@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.2](https://github.com/jdx/mr-boxington/compare/v2.5.1...v2.5.2) - 2026-12-21
+
+### Other
+
+- *(rustc)* memoize invocation digests, path aliases, and empty private checks ([#1309](https://github.com/jdx/mr-boxington/pull/1309))
+- speed up ledger seeding, CAS verification, and cache restores ([#1308](https://github.com/jdx/mr-boxington/pull/1308))
+
 ## [2.5.1](https://github.com/jdx/mr-boxington/compare/v2.5.0...v2.5.1) - 2026-12-21
 
 ### Fixed

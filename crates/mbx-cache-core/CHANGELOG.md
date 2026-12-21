@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.26.0...mbx-cache-core-v0.26.1) - 2026-12-21
+
+### Other
+
+- *(rustc)* memoize invocation digests, path aliases, and empty private checks ([#1309](https://github.com/jdx/mr-boxington/pull/1309))
+- speed up ledger seeding, CAS verification, and cache restores ([#1308](https://github.com/jdx/mr-boxington/pull/1308))
+
 ## [0.26.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.25.3...mbx-cache-core-v0.26.0) - 2026-12-20
 
 ### Added
