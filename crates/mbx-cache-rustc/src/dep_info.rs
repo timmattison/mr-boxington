@@ -1240,9 +1240,9 @@ fn names_a_scanned_library(reference: &Path, canonical_root: &Path) -> Result<bo
 /// Record what resolving `path` from `start` traverses, so retargeting or
 /// replacing a component during compilation is caught by
 /// [`NativeWalk::verify_not_modified_since`]: every symlink and intermediate
-/// directory inside `canonical_root`, and every symlink outside it together
-/// with the directory that holds the link. `/etc/alternatives/libblas.so.3` and
-/// `/lib64` are such links, and lead back into a system library directory.
+/// directory inside `canonical_root`, and the directory that holds each symlink
+/// outside it. `/etc/alternatives/libblas.so.3` and `/lib64` are such links, and
+/// lead back into a system library directory.
 ///
 /// Other directories outside `canonical_root` are not watched (e.g. `/tmp` for
 /// absolute symlinks). Neither are symlinks that are strict ancestor prefixes
@@ -1333,8 +1333,9 @@ fn record_symlink_chain(
                             || (canonical_root != target_canonical
                                 && canonical_root.starts_with(&target_canonical));
                         if !is_root_ancestor {
+                            // Replacing a link changes the directory that holds
+                            // it, also when renames put the old link back.
                             walk.directories.extend(parent.map(Path::to_path_buf));
-                            walk.aliases.insert(cursor.clone());
                         }
                     }
                     let target =
@@ -3185,10 +3186,15 @@ mod tests {
     }
 
     /// Discover the inputs of a library that searches `native`, under `root`.
+    ///
+    /// The source is written once, so that a second discovery does not itself
+    /// change an input.
     #[cfg(unix)]
     fn discover_native(root: &Path, native: &Path) -> Result<DiscoveredInputs, BypassReason> {
         let source = root.join("lib.rs");
-        std::fs::write(&source, "pub fn value() {}\n").unwrap();
+        if !source.exists() {
+            std::fs::write(&source, "pub fn value() {}\n").unwrap();
+        }
         library_with_native_search(&source, native).discover_inputs_with_mappings(
             &RustcDepInfo {
                 files: vec![source],
@@ -3247,10 +3253,10 @@ mod tests {
         symlink(native.join("openblas/libblas.so.3"), &selected).unwrap();
         let after = discover_native(&root, &native).unwrap();
         assert_eq!(digest(&after), Some(CacheDigest::blake3(b"optimized")));
-        assert!(matches!(
+        assert_eq!(
             after.verify_not_modified_since(started_at),
-            Err(BypassReason::InputModifiedDuringCompilation(_))
-        ));
+            Err(BypassReason::InputModifiedDuringCompilation(alternatives)),
+        );
     }
 
     /// An external link can be switched and switched back by renames, which
@@ -3270,16 +3276,17 @@ mod tests {
         symlink(native.join("blas/libblas.so.3"), &selected).unwrap();
         symlink(&selected, native.join("libblas.so.3")).unwrap();
 
+        discover_native(&root, &native).unwrap();
         let started_at = moment_between_writes();
         let parked = alternatives.join("parked");
         std::fs::rename(&selected, &parked).unwrap();
         std::fs::rename(&parked, &selected).unwrap();
-        assert!(matches!(
+        assert_eq!(
             discover_native(&root, &native)
                 .unwrap()
                 .verify_not_modified_since(started_at),
-            Err(BypassReason::InputModifiedDuringCompilation(_))
-        ));
+            Err(BypassReason::InputModifiedDuringCompilation(alternatives)),
+        );
     }
 
     /// Lay out a merged-`/usr` glibc the way Debian and Ubuntu do, and return
@@ -3342,12 +3349,14 @@ mod tests {
         let loader = root.join("usr/lib64/ld-linux-x86-64.so.2");
         std::fs::remove_file(&loader).unwrap();
         symlink(native.join("ld-linux-x86-64.so.2"), &loader).unwrap();
-        assert!(matches!(
+        assert_eq!(
             discover_native(&root, &native)
                 .unwrap()
                 .verify_not_modified_since(started_at),
-            Err(BypassReason::InputModifiedDuringCompilation(_))
-        ));
+            Err(BypassReason::InputModifiedDuringCompilation(
+                root.join("usr/lib64")
+            )),
+        );
     }
 
     /// The key holds the script and the entries of the searched directory by
@@ -3364,7 +3373,6 @@ mod tests {
             "sibling_is_text",
             "sibling_is_skipped_by_the_scan",
             "quoted_path",
-            "relative_path",
         ] {
             let directory = tempfile::tempdir().unwrap();
             let root = directory.path().canonicalize().unwrap();
@@ -3395,8 +3403,10 @@ mod tests {
                     std::fs::write(native.join("foo.pc"), b"\x7fELF").unwrap();
                     refer_to(native.join("foo.pc").display().to_string());
                 }
-                "quoted_path" => refer_to(format!("\"{}\"", native.join("libc.so.6").display())),
-                "relative_path" => refer_to("../x86_64-linux-gnu/libc.so.6".into()),
+                // One file name with spaces, not three words.
+                "quoted_path" => {
+                    refer_to(format!("\"a {} b\"", native.join("libc.so.6").display()));
+                }
                 _ => unreachable!(),
             }
             assert_eq!(
@@ -3510,6 +3520,23 @@ mod tests {
                 ),
                 Err(BypassReason::UnsupportedSearchPath("native".into())),
                 "{name}"
+            );
+        }
+    }
+
+    /// A linker looks a relative path up in its search directories, not in the
+    /// working directory of this process, so it is never resolved here.
+    #[test]
+    fn linker_script_paths_are_only_taken_when_absolute() {
+        for script in [
+            "INPUT(sub/libfoo.so.1)",
+            "INPUT(./libfoo.so.1)",
+            "INPUT(-l:sub/libfoo.so.1)",
+            "INPUT(=/usr/lib/libfoo.so.1)",
+        ] {
+            assert!(
+                matches!(linker_script_paths(script), NativeReferences::Untrackable),
+                "{script}"
             );
         }
     }

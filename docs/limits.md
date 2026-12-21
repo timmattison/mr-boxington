@@ -370,10 +370,19 @@ retargeting or removing a symlink changes the key while each physical file is
 charged only once against the native input byte budget. Subdirectories and directory symlinks under `-L native` are ignored because
 neither `rustc` nor the linker searches them (if a `#[link(..., modifiers = "+verbatim")]`
 attribute names a relative subdirectory path such as `subdir/libfoo.a`, pass
-that subdirectory itself via `-L native=` so its files are tracked). Dangling
-links, regular-file symlinks escaping or hopping outside the searched tree, thin
-archives (`!<thin>\n`), and linker scripts referencing other directories still
-bypass. The search root itself may be a symlink, such as a
+that subdirectory itself via `-L native=` so its files are tracked). A symlink
+may leave the searched tree on its way to a file inside it, as Debian's
+`update-alternatives` links do through `/etc/alternatives`; the links outside
+are watched during compilation. Dangling links, regular-file symlinks that end
+outside the searched tree, and thin archives (`!<thin>\n`) still bypass.
+
+A linker script may name files by absolute path when each path is the same file
+as the entry of that name in the searched directory. glibc's `libc.so` and
+`libm.so` are such scripts, so a build script that passes the system library
+directory, as `pkg-config` ones on Debian and Ubuntu do, does not keep a crate
+or its dependents out of the cache. Scripts that name any other file, a relative
+path, or a quoted path bypass, as do those that use `SEARCH_DIR` or `INCLUDE`.
+The search root itself may be a symlink, such as a
 Homebrew `opt` path. A result is not published if an entry was added to,
 removed from, or renamed within a searched directory during compilation. File
 count and total bytes are bounded. Installation paths remain part of the key, so
