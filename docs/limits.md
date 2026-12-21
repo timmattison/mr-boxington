@@ -382,6 +382,7 @@ as the entry of that name in the searched directory. glibc's `libc.so` and
 directory, as `pkg-config` ones on Debian and Ubuntu do, does not keep a crate
 or its dependents out of the cache. Scripts that name any other file, a relative
 path, or a quoted path bypass, as do those that use `SEARCH_DIR` or `INCLUDE`.
+
 The search root itself may be a symlink, such as a
 Homebrew `opt` path. A result is not published if an entry was added to,
 removed from, or renamed within a searched directory during compilation. File

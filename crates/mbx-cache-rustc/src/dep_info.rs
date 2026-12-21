@@ -1247,8 +1247,8 @@ fn names_a_scanned_library(reference: &Path, canonical_root: &Path) -> Result<bo
 /// Other directories outside `canonical_root` are not watched (e.g. `/tmp` for
 /// absolute symlinks). Neither are symlinks that are strict ancestor prefixes
 /// of `canonical_root` (such as macOS `/tmp -> /private/tmp` or a symlinked
-/// workspace parent) or the searched `directory` root itself: every search of
-/// the directory goes through those.
+/// workspace parent) or the searched `directory` root itself: those name the
+/// whole tree, not a file in it.
 fn record_symlink_chain(
     start: PathBuf,
     path: &Path,
