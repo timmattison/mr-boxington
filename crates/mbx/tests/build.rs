@@ -3288,6 +3288,94 @@ fn native_directory_ignores_subdirectories_and_rehashes_versioned_symlinks() {
     }
 }
 
+/// Debian and Ubuntu put two kinds of entry in the directory `pkg-config` names
+/// that lead out of it and back in: `libc.so`, a linker script with absolute
+/// paths, one of them through `/lib64`, and `update-alternatives` links.
+#[cfg(unix)]
+#[test]
+fn a_system_library_directory_is_cached_and_its_libraries_are_tracked() {
+    use std::os::unix::fs::symlink;
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let system = tempfile::tempdir().unwrap();
+    let system = system.path().canonicalize().unwrap();
+    let native = system.join("usr/lib/x86_64-linux-gnu");
+    let alternatives = system.join("etc/alternatives");
+    let target = project.path().join("target");
+    write_project(project.path());
+    for directory in ["blas", "openblas"] {
+        std::fs::create_dir_all(native.join(directory)).unwrap();
+        std::fs::write(native.join(directory).join("libblas.so.3"), directory).unwrap();
+    }
+    std::fs::create_dir_all(&alternatives).unwrap();
+    let selected = alternatives.join("libblas.so.3");
+    symlink(native.join("blas/libblas.so.3"), &selected).unwrap();
+    symlink(&selected, native.join("libblas.so.3")).unwrap();
+    std::fs::create_dir_all(system.join("usr/lib64")).unwrap();
+    symlink("usr/lib64", system.join("lib64")).unwrap();
+    symlink(
+        "../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+        system.join("usr/lib64/ld-linux-x86-64.so.2"),
+    )
+    .unwrap();
+    std::fs::write(native.join("ld-linux-x86-64.so.2"), b"\x7fELF loader").unwrap();
+    std::fs::write(native.join("libc.so.6"), b"\x7fELF libc").unwrap();
+    std::fs::write(
+        native.join("libc.so"),
+        format!(
+            "/* GNU ld script */\nGROUP ( {}/libc.so.6 AS_NEEDED ( {}/lib64/ld-linux-x86-64.so.2 ) )\n",
+            native.display(),
+            system.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("build.rs"),
+        format!(
+            "fn main() {{ println!(\"cargo:rerun-if-changed=build.rs\"); println!(\"cargo:rustc-link-search=native={}\"); }}\n",
+            native.display()
+        ),
+    )
+    .unwrap();
+    let check = |label: &str| {
+        cargo_with(
+            project.path(),
+            store.path(),
+            &reports.path().join(format!("{label}.json")),
+            &["check", "--offline", "--locked"],
+            &[
+                ("CARGO_TARGET_DIR", target.to_str().unwrap()),
+                ("CI", "true"),
+            ],
+        )
+        .0
+    };
+    check("cold");
+    for change in ["warm", "libc", "loader", "alternative"] {
+        std::fs::remove_dir_all(&target).unwrap();
+        match change {
+            "libc" => std::fs::write(native.join("libc.so.6"), b"\x7fELF newer").unwrap(),
+            "loader" => {
+                std::fs::write(native.join("ld-linux-x86-64.so.2"), b"\x7fELF newer").unwrap();
+            }
+            "alternative" => {
+                std::fs::remove_file(&selected).unwrap();
+                symlink(native.join("openblas/libblas.so.3"), &selected).unwrap();
+            }
+            _ => {}
+        }
+        let stats = check(change);
+        assert_eq!(stats["unconsulted"].as_u64(), Some(0), "{change}: {stats}");
+        if change == "warm" {
+            assert!(stats["hits"].as_u64().unwrap() > 0, "{change}: {stats}");
+            assert_eq!(stats["misses"].as_u64(), Some(0), "{change}: {stats}");
+        } else {
+            assert!(stats["misses"].as_u64().unwrap() > 0, "{change}: {stats}");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_crate_with_an_unshareable_native_search_path_is_incremental_on_its_first_edit() {
