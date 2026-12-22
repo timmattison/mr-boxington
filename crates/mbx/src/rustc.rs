@@ -2723,6 +2723,37 @@ fn bypassed_unit_keeps_incremental_state(arguments: &[OsString], bypass: Bypass)
             }))
 }
 
+/// Unlink the outputs of a compilation that runs outside the cache.
+///
+/// A unit that bypasses now may have been cached by an earlier build of the
+/// same target directory: a link that was cached then and is not now
+/// (`cache_links` turned off), or a search path that has since become
+/// unshareable. With `store_hardlink`, what that build left is the store's
+/// read-only object, and rustc refuses it: "output file ... is not
+/// writeable". See [`crate::materialize::clear_linked_outputs`].
+///
+/// Best effort: arguments that do not parse name no outputs mbx ever linked.
+pub(crate) fn clear_linked_outputs_of(arguments: &[OsString]) {
+    let Ok(working_dir) = std::env::current_dir() else {
+        return;
+    };
+    let Ok(invocation) =
+        RustcInvocation::parse_with(arguments, ParseOptions::caching_native_links(true))
+    else {
+        return;
+    };
+    let Ok(outputs) = invocation.outputs(&working_dir) else {
+        return;
+    };
+    crate::materialize::clear_linked_outputs(
+        outputs
+            .files
+            .iter()
+            .chain(std::iter::once(&outputs.dep_info))
+            .map(PathBuf::as_path),
+    );
+}
+
 /// The flag that gives an uncacheable workspace unit private incremental
 /// state, and where that state came from for the compilation's event row.
 /// The state either already existed in this checkout or starts empty.

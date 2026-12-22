@@ -436,6 +436,16 @@ fn a_linked_test_harness_is_replaced_by_a_link_that_is_not_cached() {
         !read_only.is_empty(),
         "a test harness should be the store's read-only object"
     );
+    let stored: Vec<((u64, u64), Vec<u8>)> = read_only
+        .iter()
+        .map(|harness| {
+            let metadata = std::fs::metadata(harness).unwrap();
+            (
+                (metadata.dev(), metadata.ino()),
+                std::fs::read(harness).unwrap(),
+            )
+        })
+        .collect();
 
     // The same target directory, now with native links left uncached: rustc
     // runs outside the cache and must still be able to write the harness an
@@ -458,15 +468,20 @@ fn a_linked_test_harness_is_replaced_by_a_link_that_is_not_cached() {
         );
     }
     // What the store kept is what the first build compiled, untouched.
-    for object in find_files(&store.path().join("actions/cas"), |_| true) {
-        let metadata = std::fs::metadata(&object).unwrap();
-        if inodes.contains(&(metadata.dev(), metadata.ino())) {
-            assert_eq!(
-                metadata.mode() & 0o222,
-                0,
-                "{} should stay read-only",
-                object.display()
-            );
-        }
+    for (identity, bytes) in &stored {
+        let object = find_files(&store.path().join("actions/cas"), |_| true)
+            .into_iter()
+            .find(|object| {
+                let metadata = std::fs::metadata(object).unwrap();
+                (metadata.dev(), metadata.ino()) == *identity
+            })
+            .expect("the store should still hold the first build's harness");
+        assert!(!is_writable(&object), "{}", object.display());
+        assert_eq!(
+            &std::fs::read(&object).unwrap(),
+            bytes,
+            "{}",
+            object.display()
+        );
     }
 }
