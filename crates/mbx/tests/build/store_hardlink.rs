@@ -399,3 +399,74 @@ fn shared_libraries_are_copied_and_build_scripts_still_linked() {
         "the restored build script should not be shared: {scripts:#?}"
     );
 }
+
+/// The test harnesses under `project`'s target: the hashed executables that
+/// `cargo test` links for `base` and `above`.
+fn test_harness_outputs(project: &Path) -> Vec<PathBuf> {
+    target_files(project, |name| {
+        (name.starts_with("base-") || name.starts_with("above-")) && !name.contains('.')
+    })
+}
+
+#[test]
+fn a_linked_test_harness_is_replaced_by_a_link_that_is_not_cached() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_linked_project(project.path());
+    if clones(project.path()) {
+        // A clone is preferred; nothing is linked on such a filesystem.
+        return;
+    }
+    let test_without_running = ["test", "--offline", "--no-run"];
+
+    cargo_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("seed.json"),
+        &test_without_running,
+        &LINKED,
+    );
+    let inodes = store_inodes(store.path());
+    let read_only: Vec<PathBuf> = test_harness_outputs(project.path())
+        .into_iter()
+        .filter(|harness| shares_with(harness, &inodes) && !is_writable(harness))
+        .collect();
+    assert!(
+        !read_only.is_empty(),
+        "a test harness should be the store's read-only object"
+    );
+
+    // The same target directory, now with native links left uncached: rustc
+    // runs outside the cache and must still be able to write the harness an
+    // earlier build linked to the store.
+    edit_base(project.path(), 22);
+    let mut links_uncached = LINKED.to_vec();
+    links_uncached.push(("MBX_CACHE_LINKS", "0"));
+    cargo_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("edit.json"),
+        &test_without_running,
+        &links_uncached,
+    );
+    for harness in &read_only {
+        assert!(
+            !harness.exists() || !shares_with(harness, &inodes),
+            "{} should no longer be the object the first build stored",
+            harness.display()
+        );
+    }
+    // What the store kept is what the first build compiled, untouched.
+    for object in find_files(&store.path().join("actions/cas"), |_| true) {
+        let metadata = std::fs::metadata(&object).unwrap();
+        if inodes.contains(&(metadata.dev(), metadata.ino())) {
+            assert_eq!(
+                metadata.mode() & 0o222,
+                0,
+                "{} should stay read-only",
+                object.display()
+            );
+        }
+    }
+}
