@@ -54,10 +54,10 @@ use crate::config::{Config, SchedulerPriority};
 use eyre::{Context, Result};
 use log::debug;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
+use std::process::{Child, ExitStatus};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -291,6 +291,9 @@ const PRIORITY_STAMP_INTERVAL: Duration = Duration::from_millis(500);
 const SLOW_WAIT_NOTICE: Duration = Duration::from_secs(60);
 /// How long a reservation holds a compilation back before it says so.
 const RESERVATION_NOTICE: Duration = Duration::from_secs(10);
+/// Why a second copy of an unmeasured program waits, as reported.
+const FIRST_LINK_GATE: &str = "first-link-measurement";
+
 /// How long the available-memory gate may defer one compilation.
 ///
 /// The gate exists to avoid piling predicted-heavy work onto a machine that is
@@ -330,6 +333,11 @@ pub(crate) struct Demand {
     name: String,
     /// Whether the invocation links a native program.
     links: bool,
+    /// Whether that link is an executable other than a libtest harness, which
+    /// is not charged below the link floor on the strength of other links.
+    executable: bool,
+    /// Cargo's build scripts share one crate name across packages.
+    build_script: bool,
     /// Permits the process's threads need whatever its memory, or `None` for
     /// half the pool: a test harness sized to the machine that has not said
     /// how many threads it will really use.
@@ -370,6 +378,8 @@ impl Demand {
         Self {
             name: name.to_string(),
             links,
+            executable: false,
+            build_script: false,
             threads: Some(1),
             learns_cpu: false,
             profile: None,
@@ -391,8 +401,15 @@ impl Demand {
     /// profile name, since a custom profile inherits from `release`.
     pub(crate) fn with_link_profile(mut self, arguments: &[std::ffi::OsString]) -> Self {
         if self.links {
+            self.executable = builds_executable(arguments);
+            self.build_script = crate::rustc::compiler_unit_kind(arguments, &self.name).as_deref()
+                == Some("build-script");
             let profile = link_profile(arguments);
-            self.name = format!("{} [{profile}]", self.name);
+            // A library can share its program's crate name, and its peak says
+            // nothing about the program's. A harness stays with its crate.
+            let library = !self.executable && !arguments.iter().any(|arg| arg == "--test");
+            let kind = if library { " (library)" } else { "" };
+            self.name = format!("{}{kind} [{profile}]", self.name);
             self.profile = Some(profile);
         } else {
             self.compile_mode = Some(format!(
@@ -428,6 +445,26 @@ impl Demand {
             ));
         }
         demand
+    }
+
+    /// The history key of an executable whose link charge, from `source`, is
+    /// still a guess: only one copy of it runs until one has been measured.
+    /// Concurrent builds of one program would otherwise all be admitted on
+    /// the same low guess. `None` for a build script.
+    /// What a link's outcome says about its program: `Some(false)` when the
+    /// compile failed, perhaps before reaching the linker. A harness shares
+    /// its program's history, so its failure counts too.
+    fn link_outcome(&self, linked: bool) -> Option<bool> {
+        if linked {
+            Some(true)
+        } else {
+            (!self.build_script && !self.name.contains(" (library) [")).then_some(false)
+        }
+    }
+
+    fn unmeasured_program(&self, source: &str) -> Option<String> {
+        (self.executable && matches!(source, "link-window" | "link-floor") && !self.build_script)
+            .then(|| ledger_key(&self.name, true))
     }
 
     /// What a compiler's measured cores are remembered under: its compile
@@ -478,6 +515,8 @@ impl Demand {
                 None => format!("{name} [test]"),
             },
             links: false,
+            executable: false,
+            build_script: false,
             threads,
             learns_cpu: true,
             profile: None,
@@ -495,6 +534,8 @@ impl Demand {
         Self {
             name: format!("{binary} {test} [nextest]"),
             links: false,
+            executable: false,
+            build_script: false,
             threads: Some(1),
             learns_cpu: true,
             profile: None,
@@ -628,6 +669,9 @@ struct Lease {
     name: Option<String>,
     #[serde(default)]
     mode_key: Option<String>,
+    /// The holder links a program, not a library that may share its name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    executable: bool,
     weight: u64,
     #[serde(default)]
     cpu: Option<u64>,
@@ -734,6 +778,10 @@ struct AdmissionState {
     /// refused with `kept_free` set so that it can be offered elsewhere first.
     keep_room: bool,
     kept_free: bool,
+    /// See [`Demand::unmeasured_program`].
+    unmeasured_program: Option<String>,
+    /// The history as of an attempt to admit that program.
+    current_history: Option<LedgerCache>,
 }
 
 impl AdmissionState {
@@ -748,6 +796,8 @@ impl AdmissionState {
             outlook: None,
             keep_room: false,
             kept_free: false,
+            unmeasured_program: None,
+            current_history: None,
         }
     }
 }
@@ -2066,7 +2116,7 @@ impl Flight {
         }
         let outcome = if hit {
             "restore hit"
-        } else if self.published_while_waiting() {
+        } else if self.published_while_waiting() || self.adapter == WORKSPACE_FLIGHT {
             self.release();
             "restore missed, flight released"
         } else {
@@ -2237,13 +2287,44 @@ impl Drop for Flight {
 /// runs. `None` means flights could not be used or the wait reached its
 /// limit; the compilation just runs.
 pub(crate) fn flight(adapter: &'static str, invocation: &str, label: &str) -> Option<Flight> {
+    join(adapter, invocation, label, FlightWait::default())
+}
+
+/// The adapter of a workspace crate's flight, keyed by action rather than
+/// invocation. Nothing queues behind a miss here: a holder that left nothing
+/// usually failed to compile these exact inputs, and every other checkout
+/// would otherwise repeat that failure in turn.
+const WORKSPACE_FLIGHT: &str = "rustc-action";
+
+/// Join the flight for one workspace crate's action key.
+///
+/// `expected` is how long the compile took when the prediction behind the key
+/// was made. A new key has no record of its own to bound the wait by.
+pub(crate) fn workspace_flight(
+    action: &str,
+    label: &str,
+    expected: Option<Duration>,
+) -> Option<Flight> {
+    let policy = FlightWait {
+        expected,
+        ..Default::default()
+    };
+    join(WORKSPACE_FLIGHT, action, label, policy)
+}
+
+fn join(
+    adapter: &'static str,
+    invocation: &str,
+    label: &str,
+    policy: FlightWait,
+) -> Option<Flight> {
     let pool = pool()?;
     match flight_at_inner(
         &pool.dir,
         adapter,
         invocation,
         label,
-        FlightWait::default(),
+        policy,
         || {},
         crate::session::report_shim_progress,
     ) {
@@ -2261,6 +2342,8 @@ const FLIGHT_WAIT_MIN: Duration = Duration::from_secs(10 * 60);
 struct FlightWait {
     notice: Duration,
     limit: Option<Duration>,
+    /// The compile time to expect when the flight has no record of one.
+    expected: Option<Duration>,
 }
 
 impl Default for FlightWait {
@@ -2268,6 +2351,7 @@ impl Default for FlightWait {
         Self {
             notice: SLOW_WAIT_NOTICE,
             limit: None,
+            expected: None,
         }
     }
 }
@@ -2328,7 +2412,7 @@ fn flight_at_inner(
     let started = Instant::now();
     if waited {
         let previous = std::fs::read(record_path(&path)).ok();
-        let previous_duration = previous_compiler_duration(previous.as_deref());
+        let previous_duration = previous_compiler_duration(previous.as_deref()).or(policy.expected);
         let limit = policy
             .limit
             .unwrap_or_else(|| duration_wait_limit(previous_duration));
@@ -2437,6 +2521,11 @@ struct MemoryLedger {
     /// Recent link measurements by code-generation profile, newest last.
     #[serde(default)]
     profile_link_peaks: BTreeMap<String, Vec<u64>>,
+    /// Program link keys that a failed compile, which may never have reached
+    /// the linker, has recorded since a link last succeeded. A harness shares
+    /// the key, but is charged as though it were not here.
+    #[serde(default)]
+    unlinked: BTreeSet<String>,
     /// Successful non-link samples, capped at the trust threshold. Peaks stay
     /// in `crates` so old shims preserve them, but dropping counts is safe.
     #[serde(default)]
@@ -2467,6 +2556,7 @@ impl Default for MemoryLedger {
             cpus: BTreeMap::new(),
             compiler_cpus: BTreeMap::new(),
             profile_link_peaks: BTreeMap::new(),
+            unlinked: BTreeSet::new(),
             compile_samples: BTreeMap::new(),
             memory_windows: BTreeMap::new(),
             memory_residuals: BTreeMap::new(),
@@ -2768,8 +2858,20 @@ pub(crate) fn record_compiler_memory(demand: &Demand, status: &ExitStatus) {
 static COMPILER_SPAWNED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 static COMPILER_EXITED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
+/// Count what `child` and the processes it starts use, so that it can be read
+/// back once they have exited. Unix does this itself, for every child.
+pub(crate) fn measure_child(child: &Child) {
+    #[cfg(windows)]
+    if let Some(usage) = crate::job_usage::JobUsage::current() {
+        usage.add(child);
+    }
+    #[cfg(not(windows))]
+    let _ = child;
+}
+
 /// Note that a compiler process has just been started.
-pub(crate) fn note_compiler_spawned() {
+pub(crate) fn note_compiler_spawned(child: &Child) {
+    measure_child(child);
     if let Ok(mut spawned) = COMPILER_SPAWNED.lock() {
         *spawned = Some(Instant::now());
     }
@@ -3272,6 +3374,7 @@ impl Pool {
                 predicted,
                 source,
             } = self.admission_plan(demand, &mut ledger_cache);
+            state.unmeasured_program = demand.unmeasured_program(source);
             // Features are refreshed with the plan and retained on admission.
             // The gate stops applying at its deadline so a machine that stays
             // short of memory delays this compilation rather than starving it.
@@ -3722,12 +3825,19 @@ impl Pool {
             demand.memory_features.set(Some(
                 estimate.map_or(memory::Features::COLD, |e| e.features),
             ));
-            memory::link_prediction(
-                ledger,
-                &key,
-                demand.profile.as_deref(),
-                LINK_WEIGHT.saturating_mul(self.bytes_per_permit),
-            )
+            let floor = LINK_WEIGHT.saturating_mul(self.bytes_per_permit);
+            let program = demand.executable && !demand.build_script;
+            let profile = demand.profile.as_deref();
+            match memory::link_prediction(ledger, &key, profile, floor, program) {
+                // Other links say little about how small a new program's will
+                // be, and concurrent builds can each be admitted on that
+                // guess. Test harnesses still borrow: a cold `cargo test`
+                // has many, none measured, and most are alike.
+                (Some(peak), "link-window") if program && peak < floor => {
+                    (Some(floor), "link-floor")
+                }
+                prediction => prediction,
+            }
         } else {
             // cc:<filename> aliases different libraries' same-named sources.
             // All non-mode/non-link keys retain the never-lowered legacy rule.
@@ -3905,6 +4015,27 @@ impl Pool {
         let mut pressure = pressure_state
             .as_ref()
             .and_then(|path| crate::pressure::sample(path, now, self.pressure_probe).ok());
+        // Not limited by the gate deadline: a first link can run for many
+        // minutes, and the guess is no better after two of them.
+        if let Some(program) = &state.unmeasured_program {
+            if live
+                .iter()
+                .any(|lease| lease.executable && lease.mode_key.as_ref() == Some(program))
+            {
+                self.gated(state, FIRST_LINK_GATE, events, || request.clone());
+                return Ok(None);
+            }
+            // A copy records its peak before it releases its lease, so one
+            // that ended since this attempt was planned is in the history now:
+            // as a measurement, or as a failure that reached further.
+            if demand.is_some_and(|demand| {
+                let plan = self.admission_plan(demand, &mut state.current_history);
+                demand.unmeasured_program(plan.source).is_none()
+                    || plan.resources.memory_bytes > resources.memory_bytes
+            }) {
+                return Ok(None);
+            }
+        }
         if self.pressure
             && self.bytes_per_permit > 0
             && !live.is_empty()
@@ -4175,6 +4306,7 @@ impl Pool {
             }),
             version: LEASE_VERSION,
             reservation: demand.is_none(),
+            executable: demand.is_some_and(|d| d.executable),
             cpu: Some(resources.cpu),
             memory_bytes: Some(resources.memory_bytes),
             weight,
@@ -4359,6 +4491,7 @@ impl Pool {
             demand.links,
             demand.profile.as_deref(),
             sample,
+            demand.link_outcome(status.success() || oom),
         ) {
             debug!("compiler memory was not recorded: {error:#}");
         }
@@ -4534,6 +4667,7 @@ impl Pool {
                 features: None,
                 calibrate: true,
             }),
+            Some(true),
         )
     }
 
@@ -4544,6 +4678,7 @@ impl Pool {
         links: bool,
         profile: Option<&str>,
         sample: Option<memory::Sample>,
+        linked: Option<bool>,
     ) -> Result<()> {
         // Plain native keys collide across libraries and never teach windows.
         let sample = sample.filter(|_| links);
@@ -4568,11 +4703,27 @@ impl Pool {
         }
         let legacy_changed =
             peak.is_some_and(|peak| update_legacy_link(&mut ledger, name, peak, links, profile));
+        if links && peak.is_some() {
+            match linked {
+                Some(true) => {
+                    ledger.unlinked.remove(name);
+                }
+                // A peak already here may be from a failure too, recorded by
+                // an mbx that did not say so. A sampled link outranks this.
+                Some(false) => {
+                    ledger.unlinked.insert(name.to_string());
+                }
+                None => {}
+            }
+        }
         if sample.is_none() && !legacy_changed {
             return Ok(());
         }
         ledger.version = LEDGER_VERSION;
         trim_compile_ledger(&mut ledger);
+        ledger
+            .unlinked
+            .retain(|key| ledger.crates.contains_key(key));
         let mut contents = serde_json::to_vec(&ledger)?;
         contents.push(b'\n');
         crate::util::write_advisory(&path, &contents)
@@ -4684,6 +4835,32 @@ fn ledger_key(name: &str, links: bool) -> String {
     } else {
         name.to_string()
     }
+}
+
+/// Whether this links a program: a `bin` crate type, which is also rustc's
+/// default. Cargo names none for a test or benchmark that brings its own
+/// harness. libtest harnesses are built with `--test`, which `cargo rustc --
+/// --test` adds beside `--crate-type bin`.
+fn builds_executable(arguments: &[std::ffi::OsString]) -> bool {
+    if arguments.iter().any(|argument| argument == "--test") {
+        return false;
+    }
+    let mut arguments = arguments.iter().filter_map(|argument| argument.to_str());
+    let mut named = false;
+    while let Some(argument) = arguments.next() {
+        let kinds = if argument == "--crate-type" {
+            arguments.next()
+        } else {
+            argument.strip_prefix("--crate-type=")
+        };
+        if let Some(kinds) = kinds {
+            if kinds.split(',').any(|kind| kind == "bin") {
+                return true;
+            }
+            named = true;
+        }
+    }
+    !named
 }
 
 /// The rustc flags that decide how much memory a link takes: optimization,
@@ -5139,6 +5316,8 @@ fn scheduler_snapshot(
                     key,
                     profile,
                     LINK_WEIGHT.saturating_mul(bytes_per_permit),
+                    // What a program by this name would be charged.
+                    true,
                 )
             } else if let Some((name, _)) = mode {
                 memory::compile_prediction(&ledger, name, key, bytes_per_permit)
@@ -6188,6 +6367,7 @@ fn scan_leases_named(leases: &Path) -> Result<(Vec<Lease>, Vec<std::ffi::OsStrin
                     mode_key: None,
                     version: LEASE_VERSION,
                     reservation: false,
+                    executable: false,
                     weight: 1,
                     cpu: None,
                     memory_bytes: None,
@@ -6274,7 +6454,15 @@ fn child_peak_rss_bytes() -> Option<u64> {
     Some(bytes).filter(|bytes| *bytes > 0)
 }
 
-#[cfg(not(unix))]
+/// On Windows, the peak committed memory of the largest process this shim
+/// ran, the linker a compiler started included. Commit rather than resident
+/// memory is what runs out there.
+#[cfg(windows)]
+fn child_peak_rss_bytes() -> Option<u64> {
+    crate::job_usage::JobUsage::current()?.peak_process_bytes()
+}
+
+#[cfg(not(any(unix, windows)))]
 fn child_peak_rss_bytes() -> Option<u64> {
     None
 }
@@ -6296,7 +6484,12 @@ pub(crate) fn child_cpu_time() -> Option<Duration> {
     Some(time(usage.ru_utime)? + time(usage.ru_stime)?)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) fn child_cpu_time() -> Option<Duration> {
+    crate::job_usage::JobUsage::current()?.cpu_time()
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn child_cpu_time() -> Option<Duration> {
     None
 }

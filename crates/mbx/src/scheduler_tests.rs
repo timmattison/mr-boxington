@@ -290,6 +290,7 @@ fn a_dead_holders_lease_is_reclaimed() {
     std::fs::write(
         &stale,
         serde_json::to_vec(&Lease {
+            executable: false,
             reservation: false,
             name: None,
             mode_key: None,
@@ -2994,6 +2995,7 @@ fn sim_request(
 
 fn sim_lease(record: &Waiting) -> Lease {
     Lease {
+        executable: false,
         reservation: false,
         version: LEASE_VERSION,
         name: None,
@@ -3959,6 +3961,327 @@ fn quantized_memory_slack_never_exceeds_exact_byte_slack() {
     assert!(accepted > 0);
 }
 
+fn executable_link(name: &str) -> Demand {
+    Demand::new(name, true).with_link_profile(&["--crate-type".into(), "bin".into()])
+}
+
+/// Admits a copy of `app` on another thread, returning once it has been
+/// refused. The thread returns the memory it was eventually charged.
+fn refused_second_copy(dir: &std::path::Path) -> std::thread::JoinHandle<u64> {
+    let dir = dir.to_path_buf();
+    let (refused, waiting) = std::sync::mpsc::channel();
+    let second = std::thread::spawn(move || {
+        let pool = pool_at(&dir, 32, 100);
+        let demand = executable_link("app");
+        // Called after each refusal, which makes it the signal to wait for.
+        let mut report = move |_| {
+            let _ = refused.send(());
+            None::<()>
+        };
+        let admission = pool.admit_spilling(&demand, None, Some(&mut report), false);
+        assert!(matches!(admission, Admission::Local(Some(_))));
+        demand.observation.get().unwrap().resources.memory_bytes
+    });
+    waiting
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the second copy was never refused");
+    second
+}
+
+#[test]
+fn a_second_copy_of_an_unmeasured_executable_waits_for_the_first_to_be_measured() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let admit = |demand: &Demand| pool.admit_unless_held(demand, None).unwrap();
+    let first = executable_link("app");
+    let held = admit(&first);
+    // Another program is not held back by it, and neither is a build script:
+    // every package's has the same name.
+    drop(admit(&executable_link("other")));
+    let script = admit(&executable_link("build_script_build"));
+    drop(admit(&executable_link("build_script_build")));
+    drop(script);
+
+    let second = refused_second_copy(dir.path());
+    pool.record_link_peak(
+        &ledger_key(&first.name, true),
+        900,
+        true,
+        first.profile.as_deref(),
+    )
+    .unwrap();
+    drop(held);
+    assert_eq!(second.join().unwrap(), 900);
+}
+
+#[test]
+fn a_second_copy_starts_when_the_first_ends_unmeasured() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let held = pool
+        .admit_unless_held(&executable_link("app"), None)
+        .unwrap();
+    let second = refused_second_copy(dir.path());
+    drop(held);
+    second.join().unwrap();
+}
+
+#[test]
+fn a_program_does_not_wait_for_a_library_that_shares_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let library =
+        Demand::new("app", true).with_link_profile(&["--crate-type".into(), "cdylib".into()]);
+    let _held = pool.admit_unless_held(&library, None).unwrap();
+    let demand = executable_link("app");
+    let plan = pool.demand_vector(&demand);
+    let mut state = AdmissionState::new(0);
+    state.unmeasured_program = demand.unmeasured_program(plan.source);
+    assert!(state.unmeasured_program.is_some());
+    let attempt = pool
+        .try_admit_state(plan.resources, plan.weight, None, &mut state, Some(&demand))
+        .unwrap();
+    assert!(attempt.is_some());
+}
+
+#[test]
+fn cargo_arguments_decide_which_links_wait_for_a_first_measurement() {
+    let waits = |name: &str, arguments: &[&str]| {
+        let arguments: Vec<_> = arguments.iter().map(std::ffi::OsString::from).collect();
+        Demand::new(name, true)
+            .with_link_profile(&arguments)
+            .unmeasured_program("link-floor")
+            .is_some()
+    };
+    assert!(waits("app", &["--crate-type", "bin"]));
+    // A `harness = false` test or benchmark names no crate type.
+    assert!(waits("own", &["--cfg", "test"]));
+    assert!(!waits("suite", &["--test"]));
+    assert!(!waits("plugin", &["--crate-type", "cdylib"]));
+    // A build script in a file of its own is named after that file.
+    assert!(!waits("build_script_main", &["--crate-type", "bin"]));
+}
+
+#[test]
+fn a_copy_planned_before_the_first_was_measured_is_planned_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let demand = executable_link("app");
+    let plan = pool.demand_vector(&demand);
+    let mut state = AdmissionState::new(0);
+    state.unmeasured_program = demand.unmeasured_program(plan.source);
+    // The first copy ends between this plan and the attempt to admit it.
+    pool.record_link_peak(
+        &ledger_key(&demand.name, true),
+        900,
+        true,
+        demand.profile.as_deref(),
+    )
+    .unwrap();
+    let attempt = pool
+        .try_admit_state(plan.resources, plan.weight, None, &mut state, Some(&demand))
+        .unwrap();
+    assert!(attempt.is_none());
+}
+
+#[test]
+fn a_copy_planned_before_a_failure_raised_the_charge_is_planned_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let demand = executable_link("app");
+    let plan = pool.demand_vector(&demand);
+    let attempt = || {
+        let mut state = AdmissionState::new(0);
+        state.unmeasured_program = demand.unmeasured_program(plan.source);
+        pool.try_admit_state(plan.resources, plan.weight, None, &mut state, Some(&demand))
+            .unwrap()
+    };
+    let fail = |peak| {
+        pool.record_link_measurement(
+            &ledger_key(&demand.name, true),
+            Some(peak),
+            true,
+            demand.profile.as_deref(),
+            None,
+            Some(false),
+        )
+        .unwrap();
+    };
+    // Nothing the plan asked for has changed.
+    fail(150);
+    assert!(attempt().is_some());
+    fail(350);
+    assert!(attempt().is_none());
+}
+
+#[test]
+fn neither_a_build_script_nor_a_library_is_held_to_the_executable_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let library =
+        Demand::new("app", true).with_link_profile(&["--crate-type".into(), "cdylib".into()]);
+    pool.record_link_peak(
+        &ledger_key(&library.name, true),
+        3,
+        true,
+        library.profile.as_deref(),
+    )
+    .unwrap();
+    let script = pool.demand_vector(&executable_link("build_script_build"));
+    assert_eq!(script.resources.memory_bytes, 3);
+    // The library's measurement is not the same-named program's.
+    let program = executable_link("app");
+    let plan = pool.demand_vector(&program);
+    assert_eq!(plan.source, "link-floor");
+    assert_eq!(plan.resources.memory_bytes, LINK_WEIGHT * 100);
+    assert!(program.unmeasured_program(plan.source).is_some());
+}
+
+#[test]
+fn a_failed_compile_does_not_count_as_a_programs_first_measurement() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let program = executable_link("app");
+    let key = ledger_key(&program.name, true);
+    let record = |peak: u64, linked: Option<bool>| {
+        pool.record_link_measurement(
+            &key,
+            Some(peak),
+            true,
+            program.profile.as_deref(),
+            None,
+            linked,
+        )
+        .unwrap();
+    };
+    let planned = || {
+        let plan = pool.demand_vector(&program);
+        let waits = program.unmeasured_program(plan.source).is_some();
+        (plan.resources.memory_bytes, waits)
+    };
+    record(150, Some(false));
+    assert_eq!(planned(), (LINK_WEIGHT * 100, true));
+    // What it reached still counts when that is more than the floor. The
+    // floor source charges whole permits.
+    record(350, Some(false));
+    assert_eq!(planned(), (400, true));
+    // The report shows what admission charges.
+    let report = scheduler_snapshot(dir.path(), 32, 100, true);
+    let entry = report
+        .entries
+        .iter()
+        .find(|entry| entry.key == key)
+        .unwrap();
+    assert_eq!(
+        (entry.source, entry.charge_bytes),
+        ("link-floor", Some(400))
+    );
+    // A successful compile is a measurement, sampled or not.
+    record(120, Some(true));
+    assert_eq!(planned(), (350, false));
+    // A later failure restores the protection when nothing else vouches for
+    // the figure, as after an upgrade or an older writer dropping the mark.
+    record(360, Some(false));
+    assert_eq!(planned(), (400, true));
+    // Once a link has been sampled, failures do not take it back.
+    pool.record_link_peak(&key, 120, true, program.profile.as_deref())
+        .unwrap();
+    record(400, Some(false));
+    assert!(!planned().1);
+}
+
+#[test]
+fn a_harness_shares_its_programs_failures_but_not_its_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let link = |arguments: &[&str]| {
+        let arguments: Vec<_> = arguments.iter().map(std::ffi::OsString::from).collect();
+        Demand::new("app", true).with_link_profile(&arguments)
+    };
+    let program = executable_link("app");
+    let harness = link(&["--crate-name", "app", "--test"]);
+    let library = link(&["--crate-name", "app", "--crate-type", "lib"]);
+    assert_eq!(
+        ledger_key(&harness.name, true),
+        ledger_key(&program.name, true)
+    );
+    // A failed harness compile is no measurement of the program either. A
+    // library's history is its own.
+    assert_eq!(harness.link_outcome(false), Some(false));
+    assert_eq!(program.link_outcome(false), Some(false));
+    assert_eq!(library.link_outcome(false), None);
+    assert_eq!(library.link_outcome(true), Some(true));
+
+    pool.record_link_measurement(
+        &ledger_key(&harness.name, true),
+        Some(150),
+        true,
+        harness.profile.as_deref(),
+        None,
+        harness.link_outcome(false),
+    )
+    .unwrap();
+    assert_eq!(pool.demand_vector(&harness).resources.memory_bytes, 150);
+    assert_eq!(
+        pool.demand_vector(&program).resources.memory_bytes,
+        LINK_WEIGHT * 100
+    );
+}
+
+#[test]
+fn an_unmeasured_executable_is_not_charged_less_than_the_floor_by_other_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let link = |name: &str, arguments: &[&str]| {
+        let arguments: Vec<_> = arguments.iter().map(std::ffi::OsString::from).collect();
+        Demand::new(name, true).with_link_profile(&arguments)
+    };
+    let program = ["--crate-type", "bin"];
+    let small = link(
+        "small",
+        &["--crate-type", "staticlib", "--crate-type", "rlib"],
+    );
+    let profile = small.profile.clone();
+    pool.record_link_peak(&ledger_key(&small.name, true), 3, true, profile.as_deref())
+        .unwrap();
+
+    let plan = pool.demand_vector(&link("app", &program));
+    assert_eq!(plan.source, "link-floor");
+    assert_eq!(plan.resources.memory_bytes, LINK_WEIGHT * 100);
+    // A test harness, one of many in a cold build, still borrows.
+    let plan = pool.demand_vector(&link("suite", &["--test"]));
+    assert_eq!(
+        (plan.source, plan.resources.memory_bytes),
+        ("link-window", 3)
+    );
+    // `cargo rustc -- --test` names a crate type for its harness too.
+    let harness = link("harness", &["--crate-type", "bin", "--test"]);
+    assert_eq!(pool.demand_vector(&harness).source, "link-window");
+    // Its own measurement takes a program below the floor.
+    let measured = link("app", &program);
+    pool.record_link_peak(
+        &ledger_key(&measured.name, true),
+        5,
+        true,
+        profile.as_deref(),
+    )
+    .unwrap();
+    assert_eq!(pool.demand_vector(&measured).resources.memory_bytes, 5);
+    // A heavier neighbor still raises a program's guess above the floor.
+    pool.record_link_peak(
+        &ledger_key(&small.name, true),
+        301,
+        true,
+        profile.as_deref(),
+    )
+    .unwrap();
+    let plan = pool.demand_vector(&link("other", &program));
+    assert_eq!(
+        (plan.source, plan.resources.memory_bytes),
+        ("link-window", 301)
+    );
+}
+
 #[test]
 fn demand_vectors_keep_mode_link_window_and_nextest_predictions_in_bytes() {
     let dir = tempfile::tempdir().unwrap();
@@ -4740,7 +5063,7 @@ fn calibrated_link_hierarchy_and_wrapped_failures_preserve_legacy_windows() {
     let pool = pool_at(dir.path(), 100, 100);
     let demand = Demand::new("crate", true);
     assert_eq!(pool.demand_vector(&demand).source, "link-floor");
-    pool.record_link_measurement("crate [link]", Some(300), true, None, None)
+    pool.record_link_measurement("crate [link]", Some(300), true, None, None, Some(true))
         .unwrap();
     assert_eq!(pool.demand_vector(&demand).source, "legacy");
     assert_eq!(pool.demand_vector(&demand).resources.memory_bytes, 300);
@@ -4759,6 +5082,7 @@ fn calibrated_link_hierarchy_and_wrapped_failures_preserve_legacy_windows() {
             features: None,
             calibrate: true,
         }),
+        Some(true),
     )
     .unwrap();
     calibrate_kind(&pool, "link");
@@ -4776,6 +5100,7 @@ fn calibrated_link_hierarchy_and_wrapped_failures_preserve_legacy_windows() {
             features: demand.memory_features.take(),
             calibrate: false,
         }),
+        Some(true),
     )
     .unwrap();
     let ledger = read_ledger(&pool.ledger_path());
@@ -4840,6 +5165,7 @@ fn native_filename_collisions_keep_the_legacy_maximum_and_never_teach_windows() 
                     features: None,
                     calibrate: true,
                 }),
+                Some(true),
             )
             .unwrap();
         }
@@ -5566,6 +5892,7 @@ fn stalled_progress_cannot_stop_admission_or_a_flight_timeout() {
                 FlightWait {
                     notice: Duration::from_millis(5),
                     limit: Some(Duration::from_millis(30)),
+                    ..Default::default()
                 },
                 || {},
                 crate::session::report_shim_progress
@@ -5794,6 +6121,7 @@ fn a_flight_wait_repeats_feedback_until_the_holder_finishes() {
         FlightWait {
             notice: interval,
             limit: Some(Duration::from_secs(10)),
+            ..Default::default()
         },
         || {},
         |message| {
@@ -5812,6 +6140,31 @@ fn a_flight_wait_repeats_feedback_until_the_holder_finishes() {
         assert!(message.starts_with("still waiting ("));
         assert!(message.contains("example_crate"));
         assert!(message.contains("reuse its result if it matches"));
+    }
+}
+
+/// A workspace flight's holder that left nothing is not queued behind again.
+#[test]
+fn a_workspace_flight_waiter_releases_when_the_holder_left_nothing() {
+    for (adapter, released) in [(WORKSPACE_FLIGHT, true), ("rustc", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut holder = Some(flight_at(dir.path(), adapter, "failed").unwrap());
+        let mut waiter = flight_at_inner(
+            dir.path(),
+            adapter,
+            "failed",
+            "example_crate",
+            FlightWait {
+                notice: Duration::ZERO,
+                ..Default::default()
+            },
+            || {},
+            |_| drop(holder.take()),
+        )
+        .unwrap();
+        assert!(waiter.waited());
+        waiter.finish_restore(false);
+        assert_eq!(waiter.released(), released, "{adapter}");
     }
 }
 
@@ -5844,6 +6197,7 @@ fn a_flight_wait_times_out_without_a_phantom_holder() {
         FlightWait {
             notice: Duration::MAX,
             limit: Some(Duration::from_millis(35)),
+            ..Default::default()
         },
         || {},
         |message| messages.push(message.to_owned()),

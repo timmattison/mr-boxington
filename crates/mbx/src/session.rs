@@ -124,6 +124,9 @@ pub(crate) const EAGER_INCREMENTAL_ENV: &str = "MBX_SESSION_EAGER_INCREMENTAL";
 /// `1` when the build carries incremental state inside cached results; see
 /// [`shared_incremental_requested`].
 pub(crate) const SHARED_INCREMENTAL_ENV: &str = "MBX_SESSION_SHARED_INCREMENTAL";
+/// `1` when carried state is compiled to fit any checkout path; see
+/// [`shared_incremental_any_path_requested`].
+pub(crate) const SHARED_INCREMENTAL_ANY_PATH_ENV: &str = "MBX_SESSION_SHARED_INCREMENTAL_ANY_PATH";
 /// `0` when shared incremental state is fetched but never packed; see
 /// [`incremental_state_packing_requested`].
 pub(crate) const PACK_INCREMENTAL_ENV: &str = "MBX_SESSION_PACK_INCREMENTAL";
@@ -2471,6 +2474,28 @@ fn is_compiler_query(described: &[OsString]) -> bool {
     })
 }
 
+/// Whether `--print` leaves this invocation with nothing to compile. Narrower
+/// than [`is_compiler_query`]: standard input is compiled, and so is a crate
+/// whose link arguments or native libraries are printed along the way.
+fn only_prints(described: &[OsString]) -> bool {
+    let mut arguments = described.iter().filter_map(|argument| argument.to_str());
+    let mut prints = false;
+    while let Some(argument) = arguments.next() {
+        let value = match argument.strip_prefix("--print") {
+            Some("") => arguments.next(),
+            Some(value) => value.strip_prefix('='),
+            None => continue,
+        };
+        if value.is_some_and(|value| {
+            value.starts_with("native-static-libs") || value.starts_with("link-args")
+        }) {
+            return false;
+        }
+        prints = true;
+    }
+    prints
+}
+
 /// Count a workspace crate that a wrapper other than clippy-driver compiles,
 /// under the wrapper's name: mbx defers to it rather than keying work it cannot
 /// see, and without this the crate is missing from the summary altogether.
@@ -2502,7 +2527,21 @@ fn transparent_compiler_demand(
     wrapped: bool,
     clippy: bool,
 ) -> crate::scheduler::Demand {
-    crate::scheduler::Demand::new(name, links_natively(described)).with_compiler_execution(
+    // Cargo names no crate type for a `harness = false` test or benchmark,
+    // which leaves rustc's default: a binary.
+    let names_a_crate_type = described.iter().any(|argument| {
+        argument.to_str().is_some_and(|argument| {
+            argument == "--crate-type" || argument.starts_with("--crate-type=")
+        })
+    });
+    let links = if names_a_crate_type {
+        links_natively(described)
+    } else {
+        let mut defaulted = described.to_vec();
+        defaulted.push("--crate-type=bin".into());
+        links_natively(&defaulted)
+    };
+    crate::scheduler::Demand::new(name, links).with_compiler_execution(
         described,
         incremental_flag,
         wrapped,
@@ -2532,11 +2571,10 @@ fn run_transparent_rustc(
     // Most probes carry no --crate-name; the target-info queries carry the
     // placeholder name `___` alongside `--print`, and compile nothing.
     let is_query = is_compiler_query(described);
-    if !is_query {
-        // An earlier build that cached this unit may have linked its outputs
-        // to the store. Nothing on this path restores or publishes, but the
-        // compiler still has to be able to write where those links are.
-        crate::rustc::clear_linked_outputs_of(described);
+    if !only_prints(described) {
+        // An earlier restore may have left read-only links where this
+        // compiler is about to write.
+        crate::rustc::clear_linked_outputs_before_bypass(&rustc, described);
     }
     let (incremental_flag, incremental_state) = bypassed
         .and_then(|bypass| crate::rustc::bypassed_library_incremental(&rustc, described, bypass))
@@ -2619,9 +2657,12 @@ fn run_transparent_rustc(
         match waited {
             Ok(status) => {
                 let own_permit = permit.is_some();
-                drop(permit);
+                // Recorded first, for another copy of this program waiting on it.
                 if let Some(demand) = &demand {
                     crate::scheduler::record_compiler_memory(demand, &status);
+                }
+                drop(permit);
+                if let Some(demand) = &demand {
                     crate::scheduler::record_compiler_cpu(demand, &status, run, own_permit);
                 }
                 if let Some(objects) = objects {
@@ -2648,8 +2689,11 @@ fn run_transparent_rustc(
         use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 
         let compiler = crate::phase_timing::phase("compiler");
+        let run = crate::scheduler::CompilerRun::start();
         let waited = command.spawn().and_then(|mut child| {
+            crate::scheduler::note_compiler_spawned(&child);
             let status = child.wait()?;
+            crate::scheduler::note_compiler_exited();
             let mut exit_code = 1;
             // SAFETY: the child owns a valid process handle until it is
             // dropped, and `exit_code` is a valid out pointer.
@@ -2660,14 +2704,18 @@ fn run_transparent_rustc(
                 Ok((exit_code, status))
             }
         });
+        let run = run.finish();
         drop(compiler);
         match waited {
             Ok((exit_code, status)) => {
-                // Windows reports no CPU time of reaped children, so there is
-                // no core count to learn here.
-                drop(permit);
+                let own_permit = permit.is_some();
+                // Recorded first, for another copy of this program waiting on it.
                 if let Some(demand) = &demand {
                     crate::scheduler::record_compiler_memory(demand, &status);
+                }
+                drop(permit);
+                if let Some(demand) = &demand {
+                    crate::scheduler::record_compiler_cpu(demand, &status, run, own_permit);
                 }
                 if let Some(objects) = objects {
                     objects.remove_superseded(&status);
@@ -3035,6 +3083,13 @@ pub(crate) fn eager_incremental_requested() -> bool {
 /// meaningful in eager mode.
 pub(crate) fn shared_incremental_requested() -> bool {
     std::env::var_os(SHARED_INCREMENTAL_ENV).is_some_and(|value| value == "1")
+}
+
+/// Whether carried state is compiled with its working directory remapped, so a
+/// checkout at another path can use it. Only meaningful with
+/// [`shared_incremental_requested`].
+pub(crate) fn shared_incremental_any_path_requested() -> bool {
+    std::env::var_os(SHARED_INCREMENTAL_ANY_PATH_ENV).is_some_and(|value| value == "1")
 }
 
 /// Whether a learned build compiles a workspace unit with private state from

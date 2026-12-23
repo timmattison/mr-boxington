@@ -68,8 +68,7 @@ by one core per lower one, so a cold compile's width survives the light
 incremental ones between them. Only the compiler's own run is measured, not a
 build server's attempt before it or the wait for a permit. Compiles shorter
 than two seconds, failed ones, ones a [build server](/build-servers) ran, and
-ones nested inside another compiler's permit are not measured, and Windows,
-which does not report the CPU time of finished child processes, measures none.
+ones nested inside another compiler's permit are not measured.
 Without a memory budget, CPU learning is off: other compiles stay at one core,
 while native links keep their two-core floor. Memory charges use predicted
 bytes from past measurements. A compile predicted to use 24 GiB on one core therefore
@@ -86,11 +85,16 @@ shared pool and each build's own CPUs. Ordinary single-threaded
 compiles start at one such share, native links at two, and unmeasured nextest
 tests at two. Higher thread counts retain at least their old memory guess.
 Measurements refine later admissions and use raw predicted bytes, without
-rounding to CPU shares. mbx measures compiler memory on Unix only, so on
-Windows, compilations keep the starting guesses. Set
-`scheduler.memory = "none"` for CPU-only scheduling.
+rounding to CPU shares. Set `scheduler.memory = "none"` for CPU-only scheduling.
 Cargo's `-j` or `CARGO_BUILD_JOBS` adds a CPU ceiling for one build; it does
 not impose another memory ceiling.
+
+On Windows, mbx adds each compiler and test binary it runs to a job object and
+reads the peak and the CPU time from that, which covers the linker and anything
+else they start. The peak is committed memory rather than the resident memory
+Unix reports, so it is usually a little higher for the same work. Windows has no
+out-of-memory killer, so a compiler that fails to allocate is recorded at what
+it reached, without the doubling a killed one gets on Unix.
 
 For compiles, mbx keeps separate histories for each set of emitted outputs,
 crate types, explicit targets, test compilation, optimization, LTO, codegen
@@ -144,8 +148,17 @@ guess when the crate has none). The cap takes precedence over the floor. With
 no sampled siblings it uses the legacy crate-wide maximum, then the default
 one-share memory guess. A link without window samples first uses
 its legacy per-key maximum, then its profile's recent link maximum if available (the global link window for links
-without a profile), then the two-share link floor. Test-binary and nextest
-histories keep their existing behavior.
+without a profile), then the two-share link floor. A program never measured (a
+binary, or a test or benchmark with its own harness, but not a libtest harness
+or a build script) is not charged below that floor on the strength of other
+links, though they can raise its charge above it. While one copy of such a
+program links, other builds wait to link the same program with the same profile,
+however long that takes. When it ends they are charged what it used, or a fresh
+guess from the history if nothing was measured. A compile that failed may never
+have reached the linker, so it does not count as measuring the program. A
+library that shares the program's name has its own history. Neither the floor
+nor the wait applies with memory scheduling off.
+Test-binary and nextest histories keep their existing behavior.
 
 Estimates can fall as old peaks roll out of the window. An OOM kill appends
 its doubled measured peak, even for wrapped work, so the charge rises to at
@@ -285,7 +298,16 @@ mbx reads depend on the platform:
 - Linux: available-memory headroom and pressure stall information (PSI), the
   kernel's measure of time lost waiting for memory
 - macOS: available-memory headroom only
-- Windows: neither, so pressure control does not pause admissions there
+- Windows: available physical memory and available commit
+
+On Windows, the figure is the smaller of two system-wide ones. Available
+physical memory counts the standby, free and zero lists, so file cache the
+system can reuse does not read as shortage. Available commit is the commit
+limit less the commit charge; when it reaches zero, allocations fail even with
+RAM to spare. Both are compared with the same shares of physical RAM as on
+other platforms. A system-managed page file can grow and raise the commit
+limit, so admissions held for low commit may resume once it has. A memory limit
+on a job object is not read.
 
 On Linux, available memory is the smaller of the host's `MemAvailable` and
 the headroom of the process's memory cgroups. Headroom counts page cache, the
@@ -442,13 +464,11 @@ For Cargo test, each test binary waits for permits before it starts:
 - Memory is charged separately using the binary's measured peak. Before a
   measurement exists, its memory guess preserves the old thread-based charge.
 
-For Cargo test, only complete suite runs are measured; a run narrowed by a
-test name, `--skip`, or `--ignored` is not. A run under a second is too short
-to average, so the binary is recorded as one core. A recorded core count only goes up,
-because a suite measured on a busy machine gets fewer cores than it would use.
-mbx measures CPU and memory on Unix only. On Windows, a Cargo test binary asks
-for its stated thread count or half the pool; an unmeasured nextest test asks
-for one core and, when memory scheduling is on, two default memory shares.
+For Cargo test, cores are measured only from complete suite runs, not from a run
+narrowed by a test name, `--skip`, or `--ignored`. A run under a second is too
+short to average, so the binary is recorded as one core. A recorded core count
+only goes up, because a suite measured on a busy machine gets fewer cores than
+it would use.
 
 On Linux, a running test gives back cores it is not using. Every second, mbx
 measures the CPU time of the test binary and every process it starts. It

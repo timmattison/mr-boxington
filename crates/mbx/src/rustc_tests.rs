@@ -1983,7 +1983,7 @@ fn external_native_mappings_preserve_installation_identity() {
     .unwrap();
     let mut portable = Portable {
         mappings: vec![PathMapping::new(&workspace, "workspace")],
-        arguments: vec![],
+        remaps: vec![],
         build_script_inputs: None,
     };
     portable.map_external_native_paths(&invocation, &workspace);
@@ -1993,7 +1993,7 @@ fn external_native_mappings_preserve_installation_identity() {
     assert!(mapped.starts_with("${native_"));
     assert!(mapped.ends_with("/libssl.a"));
     assert!(
-        portable.arguments.is_empty(),
+        portable.remaps.is_empty(),
         "external paths are not remapped in compiler output"
     );
     let other = directory.path().join("other/lib");
@@ -2027,7 +2027,7 @@ fn relative_external_native_paths_are_mapped_from_the_working_directory() {
     .unwrap();
     let mut portable = Portable {
         mappings: vec![PathMapping::new(&workspace, "workspace")],
-        arguments: vec![],
+        remaps: vec![],
         build_script_inputs: None,
     };
     portable.map_external_native_paths(&invocation, &workspace);
@@ -2045,7 +2045,7 @@ fn relative_external_native_paths_are_mapped_from_the_working_directory() {
         )
         .unwrap()
     );
-    assert!(portable.arguments.is_empty());
+    assert!(portable.remaps.is_empty());
     let absolute_invocation = RustcInvocation::parse(&[
         "--crate-type=lib".into(),
         "--emit=metadata,link".into(),
@@ -2055,7 +2055,7 @@ fn relative_external_native_paths_are_mapped_from_the_working_directory() {
     .unwrap();
     let mut absolute_portable = Portable {
         mappings: vec![PathMapping::new(&workspace, "workspace")],
-        arguments: vec![],
+        remaps: vec![],
         build_script_inputs: None,
     };
     absolute_portable.map_external_native_paths(&absolute_invocation, &workspace);
@@ -2865,7 +2865,7 @@ fn a_non_utf8_workspace_root_is_keyed_to_its_checkout() {
                 PathBuf::from(OsStr::from_bytes(name)),
                 "workspace",
             )],
-            arguments: Vec::new(),
+            remaps: Vec::new(),
             build_script_inputs: None,
         };
         portable.key_workspace_to_checkout(false);
@@ -3132,4 +3132,362 @@ fn only_compilers_with_fresh_sessions_are_recognized() {
     ] {
         assert!(!release_builds_sessions_from_scratch(version), "{version}");
     }
+}
+
+#[test]
+fn a_cwd_remapped_compile_is_given_no_argument_naming_its_checkout() {
+    let compile = |root: &str, shared: bool| {
+        let root = Path::new(root);
+        let mut remaps = vec![(
+            root.join("target/debug/build/fixture-1/out"),
+            "${target}/debug/build/fixture-1/out".to_string(),
+        )];
+        if shared {
+            remaps.insert(0, (root.to_path_buf(), "${workspace}".to_string()));
+        }
+        let portable = Portable {
+            mappings: vec![PathMapping::new(root, "workspace")],
+            remaps,
+            build_script_inputs: None,
+        };
+        let applied = portable.applied_to(&[OsString::from("src/lib.rs")]);
+        portable.for_cwd_remap(&applied, root)
+    };
+    for (shared, expected) in [(true, "${workspace}"), (false, ".")] {
+        let (first, prefix) = compile("/first", shared);
+        assert_eq!(prefix, expected);
+        assert_eq!(first, [OsString::from("src/lib.rs")]);
+        assert_eq!(compile("/second", shared), (first, prefix));
+    }
+}
+
+/// A shared root above the working directory is not what the working
+/// directory's remap stands for, so its flag stays.
+#[test]
+fn a_cwd_remap_below_the_workspace_root_keeps_the_root_flag() {
+    let root = Path::new("/workspace");
+    let portable = Portable {
+        mappings: vec![PathMapping::new(root, "workspace")],
+        remaps: vec![(root.to_path_buf(), "${workspace}".to_string())],
+        build_script_inputs: None,
+    };
+    let applied = portable.applied_to(&[OsString::from("src/lib.rs")]);
+    assert_eq!(
+        portable.for_cwd_remap(&applied, &root.join("member")),
+        (applied.clone(), ".")
+    );
+}
+
+/// The working directory's remap only covers its own spelling, so a root flag
+/// written another way stays.
+#[test]
+fn a_cwd_remap_keeps_a_root_flag_spelled_another_way() {
+    let root = Path::new("/workspace");
+    let portable = Portable {
+        mappings: vec![PathMapping::new(root, "workspace")],
+        remaps: vec![(PathBuf::from("/alias"), "${workspace}".to_string())],
+        build_script_inputs: None,
+    };
+    let applied = portable.applied_to(&[OsString::from("src/lib.rs")]);
+    assert_eq!(
+        portable.for_cwd_remap(&applied, root),
+        (applied.clone(), "${workspace}")
+    );
+}
+
+#[test]
+fn a_cwd_remapped_compile_names_its_output_directory_relative_to_the_checkout() {
+    let compile = |root: &str| {
+        let root = std::env::temp_dir().join(root);
+        let deps = root.join("target").join("deps");
+        let joined = format!("--out-dir={}", deps.display());
+        let split = [OsString::from("--out-dir"), deps.into_os_string()];
+        let mut arguments = vec![OsString::from(joined)];
+        arguments.extend(split);
+        RelativeOutDir::new(arguments, &root, None)
+            .arguments
+            .clone()
+    };
+    let relative = Path::new("target").join("deps");
+    assert_eq!(
+        compile("first"),
+        [
+            OsString::from(format!("--out-dir={}", relative.display())),
+            OsString::from("--out-dir"),
+            relative.into_os_string(),
+        ]
+    );
+    assert_eq!(compile("first"), compile("second"));
+}
+
+#[test]
+fn an_output_directory_outside_the_working_directory_stays_absolute() {
+    let root = std::env::temp_dir().join("checkout");
+    let outside = std::env::temp_dir().join("shared-target");
+    let arguments = vec![OsString::from("--out-dir"), outside.into_os_string()];
+    let given = RelativeOutDir::new(arguments.clone(), &root, None);
+    assert_eq!(given.arguments, arguments);
+}
+
+/// Cargo moves a long command line into an `@argfile`.
+#[test]
+fn a_cwd_remapped_compile_rewrites_its_output_directory_in_a_response_file() {
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    let deps = root.join("target").join("deps");
+    let original = root.join("arguments");
+    let contents = format!("--crate-name\nfixture\n--out-dir\n{}\n", deps.display());
+    std::fs::write(&original, &contents).unwrap();
+    let mut flag = OsString::from("@");
+    flag.push(&original);
+
+    let given = RelativeOutDir::new(vec![flag], root, None);
+    let rewritten = profile_arguments(&given.arguments);
+    assert_eq!(
+        rewritten,
+        [
+            OsString::from("--crate-name"),
+            OsString::from("fixture"),
+            OsString::from("--out-dir"),
+            Path::new("target").join("deps").into_os_string(),
+        ]
+    );
+    // Cargo's own file is left as it wrote it.
+    assert_eq!(std::fs::read_to_string(&original).unwrap(), contents);
+}
+
+/// The dep-info is cached and restored into other target layouts, so it has to
+/// name its outputs by the path Cargo passed.
+#[test]
+fn a_cwd_remapped_compile_leaves_dep_info_naming_absolute_outputs() {
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    let deps = root.join("my target").join("deps");
+    let arguments = vec![OsString::from("--out-dir"), deps.clone().into_os_string()];
+    let given = RelativeOutDir::new(arguments, root, None);
+    let relative = Path::new("my target").join("deps");
+    let dep_info = root.join("demo.d");
+    let written = |out_dir: &Path| {
+        format!(
+            "{}: src/lib.rs\n\n{}: src/lib.rs\n\nsrc/lib.rs:\n",
+            out_dir.join("demo.d").display(),
+            out_dir.join("libdemo.rlib").display(),
+        )
+    };
+    std::fs::write(&dep_info, written(&relative)).unwrap();
+
+    given.finish(&dep_info).unwrap();
+
+    assert_eq!(std::fs::read_to_string(&dep_info).unwrap(), written(&deps));
+}
+
+#[test]
+fn a_relative_output_directory_is_never_read_as_a_response_file() {
+    let root = std::env::temp_dir().join("checkout");
+    let deps = root.join("@target").join("deps");
+    let arguments = vec![OsString::from("--out-dir"), deps.into_os_string()];
+    let given = RelativeOutDir::new(arguments, &root, None);
+    assert_eq!(
+        given.arguments[1],
+        Path::new(".").join("@target").join("deps")
+    );
+}
+
+#[test]
+fn unpacked_debug_info_keeps_an_absolute_output_directory_outside_apple() {
+    let root = std::env::temp_dir().join("checkout");
+    let arguments = vec![
+        OsString::from("--out-dir"),
+        root.join("target").into_os_string(),
+        OsString::from("-C"),
+        OsString::from("split-debuginfo=unpacked"),
+    ];
+    let linux = RelativeOutDir::new(arguments.clone(), &root, Some("x86_64-unknown-linux-gnu"));
+    assert_eq!(linux.arguments, arguments);
+    let apple = RelativeOutDir::new(arguments, &root, Some("aarch64-apple-darwin"));
+    assert_eq!(apple.arguments[1], "target");
+}
+
+#[test]
+fn the_working_directory_is_remapped_only_where_state_survives_it() {
+    let arguments = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+    let stable = "rustc 1.100.0 (abc 2026-11-12)";
+    let nightly = "rustc 1.101.0-nightly (abc 2026-10-01)";
+    let policy = |version, values: &[&str]| cwd_remap_policy(version, &arguments(values), false);
+    assert_eq!(policy(stable, &[]), Some(CwdRemap { bootstrap: true }));
+    assert_eq!(policy(nightly, &[]), Some(CwdRemap { bootstrap: false }));
+    assert_eq!(
+        policy(nightly, &["-Zthreads=8"]),
+        Some(CwdRemap { bootstrap: false })
+    );
+    assert_eq!(policy("rustc 1.99.0 (abc 2026-10-01)", &[]), None);
+    assert_eq!(policy(stable, &["-Zthreads=8"]), None);
+    assert_eq!(policy(stable, &["-Z", "threads=8"]), None);
+    assert_eq!(policy(nightly, &["-Zremap-cwd-prefix=/x"]), None);
+    assert_eq!(cwd_remap_policy(stable, &[], true), None);
+}
+
+#[test]
+fn a_dep_info_record_of_the_bootstrap_variable_is_noticed() {
+    let directory = tempfile::tempdir().unwrap();
+    let dep_info = directory.path().join("demo.d");
+    for (text, read) in [
+        ("# env-dep:RUSTC_BOOTSTRAP\n", true),
+        ("# env-dep:RUSTC_BOOTSTRAP=1\n", true),
+        ("# env-dep:RUSTC_BOOTSTRAP_X=1\n", false),
+        ("demo.rlib: src/lib.rs\n", false),
+    ] {
+        std::fs::write(&dep_info, text).unwrap();
+        assert_eq!(reads_bootstrap(&dep_info), read, "{text}");
+    }
+}
+
+#[test]
+fn a_bypassed_compilation_unlinks_the_read_only_outputs_it_will_write() {
+    let directory = tempfile::tempdir().unwrap();
+    let dylib = format!(
+        "{}demo-0a1b{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let mut names = vec![dylib, "demo-0a1b.d".into(), "libdemo-0a1b.rmeta".into()];
+    names.push("libother-0a1b.rlib".into());
+    let store = directory.path().join("store");
+    std::fs::write(&store, b"object").unwrap();
+    let mut permissions = std::fs::metadata(&store).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&store, permissions).unwrap();
+    for name in &names {
+        std::fs::hard_link(&store, directory.path().join(name)).unwrap();
+    }
+
+    let mut arguments = [
+        "--crate-name",
+        "demo",
+        "--crate-type",
+        "proc-macro",
+        "--emit=dep-info,link",
+        "-C",
+        "extra-filename=-0a1b",
+        // Unknown to the parser, which is one way to bypass.
+        "-Zunmodelled",
+        "--out-dir",
+    ]
+    .map(OsString::from)
+    .to_vec();
+    arguments.push(directory.path().into());
+    clear_linked_outputs_before_bypass(OsStr::new("rustc"), &arguments);
+
+    let left: Vec<bool> = names
+        .iter()
+        .map(|name| directory.path().join(name).exists())
+        .collect();
+    // Metadata was not asked for, and the last file is another unit's.
+    assert_eq!(left, [false, false, true, true]);
+    assert_eq!(std::fs::read(&store).unwrap(), b"object");
+}
+
+#[test]
+fn a_bypass_asks_rustc_what_only_the_source_declares() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("lib.rs");
+    std::fs::write(
+        &source,
+        "#![crate_name = \"real\"]\n#![crate_type = \"rlib\"]\n",
+    )
+    .unwrap();
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let arguments = [source.into_os_string()];
+    assert_eq!(
+        declared_in_source(&rustc, &arguments),
+        ["--crate-name", "real", "--crate-type", "rlib"].map(OsString::from)
+    );
+}
+
+#[test]
+fn a_bypass_reads_output_paths_in_every_spelling() {
+    let paths = |arguments: &[&str]| {
+        bypassed_output_paths(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
+    };
+    assert_eq!(
+        paths(&[
+            "--crate-name=demo",
+            "--codegen=extra-filename=-1",
+            "--out-dir=out",
+            "--emit",
+            "metadata,dep-info=deps/demo.d",
+        ]),
+        [
+            PathBuf::from("out").join("libdemo-1.rmeta"),
+            PathBuf::from("deps/demo.d"),
+        ]
+    );
+    let linked =
+        |target: &str| paths(&["src/my-tool.rs", "--crate-type", "bin", "--target", target]);
+    assert_eq!(
+        linked("x86_64-unknown-linux-gnu"),
+        [PathBuf::from("my_tool")]
+    );
+    assert!(linked("my-board").contains(&PathBuf::from("my_tool.exe")));
+    assert_eq!(
+        linked("x86_64-pc-windows-msvc"),
+        ["my_tool.exe", "my_tool.lib", "my_tool.exp", "my_tool.pdb"].map(PathBuf::from)
+    );
+    assert_eq!(
+        paths(&["--crate-name", "demo", "-o", "bin/demo"]),
+        [PathBuf::from("bin/demo")]
+    );
+    assert_eq!(
+        paths(&["src/demo.rs", "-obin/demo"]),
+        [PathBuf::from("bin/demo")]
+    );
+    let remapped = paths(&[
+        "demo.rs",
+        "--remap-path-prefix",
+        "/a=b.rs",
+        "--emit=metadata",
+    ]);
+    assert_eq!(remapped, [PathBuf::from("libdemo.rmeta")]);
+    let rlib = paths(&["demo.rs", "--sysroot", "tools.rs", "--crate-type", "rlib"]);
+    assert_eq!(rlib, [PathBuf::from("libdemo.rlib")]);
+    assert_eq!(
+        paths(&["demo.rs", "--emit=metadata=out/a.rmeta", "-o", "unused"]),
+        [PathBuf::from("out/a.rmeta")]
+    );
+    assert!(paths(&["demo.rs", "-o", "-", "--emit=dep-info=-,link"]).is_empty());
+    assert_eq!(
+        paths(&["demo.rs", "--emit=dep-info,metadata", "-o", "out/name.bin"]),
+        [
+            PathBuf::from("out").join("name.d"),
+            PathBuf::from("out").join("libname.rmeta"),
+        ]
+    );
+    assert_eq!(
+        paths(&[
+            "demo.rs",
+            "--crate-type=rlib",
+            "--emit=metadata,link",
+            "-oout/name"
+        ]),
+        [
+            PathBuf::from("out").join("libname.rmeta"),
+            PathBuf::from("out").join("libdemo.rlib"),
+        ]
+    );
+    assert_eq!(
+        paths(&["demo.rs", "--emit=metadata=old", "--emit=metadata=new"]),
+        [PathBuf::from("new")]
+    );
+    assert_eq!(
+        paths(&[
+            "demo.rs",
+            "--emit=metadata,dep-info",
+            "-oout/name",
+            "-Cextra-filename=-abc"
+        ]),
+        [
+            PathBuf::from("out").join("libname-abc.rmeta"),
+            PathBuf::from("out").join("name-abc.d"),
+        ]
+    );
 }

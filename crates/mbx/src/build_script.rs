@@ -2,9 +2,10 @@
 
 use crate::ar::ArDeterminism;
 use crate::materialize::{
-    apply_file_mode, denormalize_output_text, file_mode, find_blobs,
+    apply_file_mode, denormalize_output_text, file_mode, find_blobs, normalize_output_text,
     normalize_output_text_with_aliases, read_canonical_blob, read_verified_blob, record_action_hit,
-    replay_bytes, staging_directory, validate_file_mode,
+    replay_bytes, staging_directory, validate_file_mode, with_resolved_root_aliases,
+    written_spellings,
 };
 use crate::session;
 use eyre::{Context as _, Result, bail};
@@ -43,6 +44,13 @@ pub(crate) const PREDICTION_VERSION: u8 = 6;
 /// its shape, the keys differ anyway, and a cache server refuses uploads of a
 /// schema newer than the one it knows.
 pub(crate) const ACTION_SCHEMA_VERSION: u8 = 6;
+
+/// Which search for embedded paths approved a result. It is in the action key
+/// as well as the invocation key: an older mbx sharing the cache would
+/// otherwise store its unchecked result under the same action key, over one
+/// that was checked. This is not the schema version, which a cache server
+/// refuses when it is newer than the one it knows.
+const PORTABILITY_VERSION: u8 = 3;
 
 #[derive(Debug, Serialize)]
 struct Invocation<'a> {
@@ -91,6 +99,8 @@ struct Action<'a> {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     link_dirs: &'a BTreeMap<&'a str, bool>,
     out_dir: Option<&'a str>,
+    /// [`PORTABILITY_VERSION`].
+    portability: u8,
     /// The profile directory the script runs for, such as `${target}/debug`.
     /// `OUT_DIR`'s placeholder hides it and the binary's own key is the same
     /// in every profile that compiles it identically, yet a script can read
@@ -210,7 +220,7 @@ pub(crate) fn install(executable: &Path, binary_action: &CacheDigest) -> Result<
 ///
 /// Sixteen hex digits name the binary uniquely enough, and keep the path
 /// short enough for a shebang line.
-fn pinned_binary_identity(mbx: &Path) -> std::io::Result<String> {
+pub(crate) fn pinned_binary_identity(mbx: &Path) -> std::io::Result<String> {
     let metadata = std::fs::metadata(mbx)?;
     let modified = metadata
         .modified()
@@ -225,6 +235,26 @@ fn pinned_binary_identity(mbx: &Path) -> std::io::Result<String> {
     Ok(identity.hash.get(..16).unwrap_or(&identity.hash).to_owned())
 }
 
+/// Replace a stand-in copied from another target directory with one for `mbx`,
+/// which may not be the mbx that made the copy. `executable` will sit `depth`
+/// levels below `profile` once its unit is renamed into place, and keeps its
+/// modification time, which Cargo reads for freshness.
+pub(crate) fn replace_launcher(
+    mbx: &Path,
+    executable: &Path,
+    profile: &Path,
+    depth: usize,
+) -> std::io::Result<()> {
+    let modified = std::fs::metadata(executable)?.modified()?;
+    // Removed first, because the copy may share its inode with the donor's.
+    std::fs::remove_file(executable)?;
+    install_launcher_below(mbx, executable, profile, depth)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(executable)?
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+}
+
 #[cfg(unix)]
 fn install_launcher(mbx: &Path, executable: &Path) -> std::io::Result<()> {
     let depth = profile_depth(executable);
@@ -232,6 +262,26 @@ fn install_launcher(mbx: &Path, executable: &Path) -> std::io::Result<()> {
         .ancestors()
         .nth(depth)
         .ok_or_else(|| std::io::Error::other("build-script path has no Cargo profile directory"))?;
+    install_launcher_below(mbx, executable, profile, depth)?;
+    // Recorded only once the launcher is in place, so a failed install is not
+    // taken for a profile whose launchers are all current. Written on every
+    // install: rewriting a few bytes is cheaper than reading them first, and
+    // it keeps a moved profile's marker current.
+    if let Some(root) = crate::target_seed::launcher_root(profile) {
+        let _ = std::fs::write(profile.join(crate::target_seed::LAUNCHER_ROOT_MARKER), root);
+    }
+    Ok(())
+}
+
+/// Pin `mbx` under `profile` and write its launcher at `executable`, which
+/// sits, or will sit, `depth` levels below the profile.
+#[cfg(unix)]
+fn install_launcher_below(
+    mbx: &Path,
+    executable: &Path,
+    profile: &Path,
+    depth: usize,
+) -> std::io::Result<()> {
     // Put the pinned binary under the profile, which every build script of
     // that profile shares, so the launcher stays portable when a target
     // directory moves between checkouts or CI runners.
@@ -249,15 +299,7 @@ fn install_launcher(mbx: &Path, executable: &Path) -> std::io::Result<()> {
     let launcher = absolute_shebang(&profile.join(&relative))
         .unwrap_or_else(|| shell_launcher(&relative, depth));
     std::fs::write(executable, launcher)?;
-    std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755))?;
-    // Recorded only once the launcher is in place, so a failed install is not
-    // taken for a profile whose launchers are all current. Written on every
-    // install: rewriting a few bytes is cheaper than reading them first, and
-    // it keeps a moved profile's marker current.
-    if let Some(root) = crate::target_seed::launcher_root(profile) {
-        let _ = std::fs::write(profile.join(crate::target_seed::LAUNCHER_ROOT_MARKER), root);
-    }
-    Ok(())
+    std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755))
 }
 
 /// The launcher for a path no shebang can name: a shell script that reaches the
@@ -385,7 +427,6 @@ fn launcher_identity(launcher: &str) -> Option<&str> {
 /// directory: `<profile>/build/<unit>/<name>` before Cargo 1.100, and
 /// `<profile>/build/<package>/<hash>/out/<name>` from it. An old-layout unit
 /// directory is `<package>-<hash>`, so it is never named `out`.
-#[cfg(any(unix, mbx_build_script_launcher))]
 fn profile_depth(executable: &Path) -> usize {
     if executable.parent().and_then(Path::file_name) == Some("out".as_ref()) {
         5
@@ -396,9 +437,9 @@ fn profile_depth(executable: &Path) -> usize {
 
 /// Put `mbx` at `destination`, complete from the moment it appears there. One
 /// that is already there stays: a launcher needs some mbx at the path it
-/// names, and any mbx can stand in for a build script. Seeding pins another
-/// checkout's binaries with this too, and a profile that lost its own is
-/// given the running mbx under the names its launchers kept. None is ever
+/// names, and any mbx can stand in for a build script. A profile that lost its
+/// own binaries is given the running mbx under the names its launchers kept.
+/// None is ever
 /// written in place, so sharing an inode with the source is safe.
 #[cfg(unix)]
 pub(crate) fn install_pinned_binary(mbx: &Path, destination: &Path) -> std::io::Result<()> {
@@ -455,8 +496,26 @@ pub(crate) fn install_pinned_binary(mbx: &Path, destination: &Path) -> std::io::
 
 #[cfg(not(unix))]
 fn install_launcher(mbx: &Path, executable: &Path) -> std::io::Result<()> {
+    let depth = profile_depth(executable);
+    let profile = executable
+        .ancestors()
+        .nth(depth)
+        .ok_or_else(|| std::io::Error::other("build-script path has no Cargo profile directory"))?;
+    install_launcher_below(mbx, executable, profile, depth)
+}
+
+/// Pin `mbx` under `profile` and write a launcher for it at `executable`. The
+/// launcher searches the directories above it, so it needs no depth.
+#[cfg(not(unix))]
+#[cfg_attr(not(mbx_build_script_launcher), allow(unused_variables))]
+fn install_launcher_below(
+    mbx: &Path,
+    executable: &Path,
+    profile: &Path,
+    _depth: usize,
+) -> std::io::Result<()> {
     #[cfg(mbx_build_script_launcher)]
-    match install_embedded_launcher(mbx, executable) {
+    match install_embedded_launcher(mbx, executable, profile) {
         Ok(()) => return Ok(()),
         Err(error) => log::debug!(
             "copying mbx to {} because its launcher could not be installed: {error}",
@@ -478,13 +537,9 @@ const LAUNCHER: &[u8] = include_bytes!(env!("MBX_BUILD_SCRIPT_LAUNCHER"));
 /// Write the launcher to a build script's path and pin this mbx under the
 /// profile for it to start.
 #[cfg(mbx_build_script_launcher)]
-fn install_embedded_launcher(mbx: &Path, executable: &Path) -> std::io::Result<()> {
+fn install_embedded_launcher(mbx: &Path, executable: &Path, profile: &Path) -> std::io::Result<()> {
     use crate::build_script_launcher as launcher;
 
-    let profile = executable
-        .ancestors()
-        .nth(profile_depth(executable))
-        .ok_or_else(|| std::io::Error::other("build-script path has no Cargo profile directory"))?;
     let identity = pinned_binary_identity(mbx)?;
     // The launcher reads the pinned binary's directory from the end of its
     // own file, and looks for it by a path relative to itself, so a target
@@ -756,7 +811,7 @@ pub(crate) fn run() -> Result<ExitCode> {
     let invocation_bytes = canonical_json(&Invocation {
         binary_action: &binary_action,
         kind: ADAPTER,
-        version: 1,
+        version: PORTABILITY_VERSION,
     })?;
     let invocation = CacheDigest::blake3(&invocation_bytes);
     let head = checkout_head();
@@ -857,6 +912,12 @@ pub(crate) fn run() -> Result<ExitCode> {
             // script read them as they were before. Cargo runs it again, and
             // that run starts from the tree this one left.
             record_bypass("build-script-wrote-its-inputs");
+            return Ok(());
+        }
+        if streams_keep_a_root(&output.stdout, &output.stderr, &build_script_mappings()) {
+            // Restored as written, the text would name this checkout in
+            // another one.
+            record_bypass("build-script-unportable-output");
             return Ok(());
         }
         publish(&action, &action_bytes, &output.stdout, &output.stderr)?;
@@ -1352,12 +1413,23 @@ fn build_action(
             .iter()
             .any(|name| name == "OUT_DIR")
     };
-    let embedded_roots = embedded_root_needles(|name| std::env::var_os(name))
+    let mut embedded_roots = embedded_root_needles(|name| std::env::var_os(name))
         .into_iter()
         .filter(|(name, _)| {
             *name != "OUT_DIR" && prediction.embedded_roots.iter().any(|root| root == name)
         })
         .collect::<BTreeMap<_, _>>();
+    // `out_dir` keys the literal path. Its short name depends on what was
+    // created beside it, so the same path can get another one after a clean.
+    if out_dir_embedded
+        && let Some(short) = std::env::var_os("OUT_DIR")
+            .and_then(|path| crate::util::short_spelling(Path::new(&path)))
+    {
+        embedded_roots.insert(
+            "OUT_DIR",
+            BTreeSet::from([short.to_string_lossy().into_owned()]),
+        );
+    }
     let out_dir = (out_dir_embedded || checkout_local)
         .then(|| std::env::var("OUT_DIR"))
         .transpose()?;
@@ -1383,6 +1455,7 @@ fn build_action(
         kind: ADAPTER,
         link_dirs: &link_dirs,
         out_dir: out_dir.as_deref(),
+        portability: PORTABILITY_VERSION,
         profile: &profile,
         version: ACTION_SCHEMA_VERSION,
     })?;
@@ -2226,8 +2299,20 @@ const EMBEDDABLE_ROOTS: [&str; 5] = [
     "CARGO_HOME",
 ];
 
+/// A Windows verbatim path as most programs write it: `\\?\C:\work` as
+/// `C:\work`, and `\\?\UNC\server\share` as `\\server\share`. `canonicalize`
+/// returns the verbatim form there, which a script may well strip.
+fn without_verbatim_prefix(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    if let Some(share) = rest.strip_prefix(r"UNC\") {
+        return Some(format!(r"\\{share}"));
+    }
+    (rest.as_bytes().get(1) == Some(&b':')).then(|| rest.to_string())
+}
+
 /// Each set root with its spellings: the value as given and, where it
-/// differs, the symlink-resolved path a script gets from `canonicalize`.
+/// differs, the symlink-resolved path a script gets from `canonicalize`, with
+/// and without the prefix Windows puts on it, each also by its 8.3 short name.
 ///
 /// The managed target directory is a symlink, so a script that canonicalizes a
 /// path under `OUT_DIR` writes the resolved spelling, which names the managed
@@ -2244,9 +2329,17 @@ fn embedded_root_needles(
         };
         let mut needles = BTreeSet::new();
         if let Ok(resolved) = std::fs::canonicalize(&value) {
-            needles.insert(resolved.to_string_lossy().into_owned());
+            let resolved = resolved.to_string_lossy().into_owned();
+            needles.extend(without_verbatim_prefix(&resolved));
+            needles.insert(resolved);
         }
         needles.insert(value.to_string_lossy().into_owned());
+        let short = needles
+            .iter()
+            .filter_map(|needle| crate::util::short_spelling(Path::new(needle)))
+            .map(|short| short.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        needles.extend(short);
         roots.push((name, needles));
     }
     roots
@@ -2275,6 +2368,26 @@ fn search_output_tree(
     roots: &[(&'static str, BTreeSet<String>)],
     commit: Option<&str>,
 ) -> Result<(Vec<String>, bool)> {
+    // A script writes a path however its format does: `{:?}` doubles every
+    // Windows separator and writes a control character as `\u{1b}`, and some
+    // write forward slashes. The action key keeps
+    // the unescaped spellings, so these are only searched for.
+    let written = roots
+        .iter()
+        .map(|(name, needles)| {
+            let written = needles
+                .iter()
+                .flat_map(|needle| {
+                    let debug = format!("{needle:?}");
+                    written_spellings(needle)
+                        .into_iter()
+                        .map(|(spelling, _)| spelling)
+                        .chain([debug[1..debug.len() - 1].to_string()])
+                })
+                .collect::<BTreeSet<_>>();
+            (*name, written)
+        })
+        .collect::<Vec<_>>();
     let mut found = BTreeSet::new();
     let mut found_commit = false;
     let mut search = |haystack: &[u8]| {
@@ -2283,12 +2396,20 @@ fn search_output_tree(
         {
             found_commit = embeds_commit(haystack, commit);
         }
-        for (name, needles) in roots {
-            if !found.contains(name)
-                && needles
-                    .iter()
-                    .any(|needle| memchr::memmem::find(haystack, needle.as_bytes()).is_some())
-            {
+        // `lib.exe` records the path an object was given by, which for
+        // `aws-lc-sys` is a short name. A linker only labels the member with
+        // it, so it does not tie the archive to this checkout.
+        let labels = crate::ar::long_names(haystack).unwrap_or(0..0);
+        let names = |needle: &str| {
+            let find = |text: &[u8]| memchr::memmem::find(text, needle.as_bytes()).is_some();
+            if has_numbered_short_name(needle.as_bytes()) {
+                find(&haystack[..labels.start]) || find(&haystack[labels.end..])
+            } else {
+                find(haystack)
+            }
+        };
+        for (name, needles) in &written {
+            if !found.contains(name) && needles.iter().any(|needle| names(needle)) {
                 found.insert(*name);
             }
         }
@@ -2555,6 +2676,110 @@ fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// Whether either stream names a root by its resolved path without its `\\?\`
+/// prefix, where that differs from the root as Cargo names it: through a
+/// junction, for one. It is not rewritten, because declared watches are
+/// normalized the same way and `..` after a junction means something else than
+/// after the directory it points to.
+fn streams_keep_a_root(stdout: &[u8], stderr: &[u8], mappings: &[PathMapping]) -> bool {
+    let plain = mappings
+        .iter()
+        .filter_map(|mapping| mapping.root.canonicalize().ok())
+        .filter_map(|resolved| resolved.to_str().and_then(without_verbatim_prefix))
+        .collect::<Vec<_>>();
+    [stdout, stderr]
+        .into_iter()
+        .any(|stream| names_unmapped_path(stream, mappings, &plain))
+        || directives_keep_a_short_name(stdout, mappings, &plain)
+}
+
+/// Whether a Cargo directive names a checkout by a short name that is not
+/// rewritten: that of one of the resolved paths in `plain`, or one of
+/// something below a root.
+///
+/// Only directives that can affect a build count. `aws-lc-sys` also prints
+/// what `cl.exe` said about files it named that way, plainly and as warnings,
+/// and refusing the result for it would run the script in every checkout.
+fn directives_keep_a_short_name(stdout: &[u8], mappings: &[PathMapping], plain: &[String]) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let directives = String::from_utf8_lossy(stdout)
+        .lines()
+        .filter(|line| cargo_directive(line).is_some_and(|it| !it.starts_with("warning=")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let short = plain
+        .iter()
+        .filter_map(|path| crate::util::short_spelling(Path::new(path)))
+        .filter_map(|short| short.to_str().map(String::from))
+        .collect::<Vec<_>>();
+    names_unmapped_path(directives.as_bytes(), mappings, &short)
+        || names_short_child(&normalize_output_text_with_aliases(
+            directives.as_bytes(),
+            mappings,
+        ))
+}
+
+/// Whether normalized text names something below a checkout's root by a
+/// numbered short name, such as `${target}\debug\build\AWS-LC~1`. Windows
+/// numbers names in the order they were created, so in another checkout the
+/// same name can belong to a different directory.
+fn names_short_child(text: &[u8]) -> bool {
+    [
+        "${build_script_out_dir",
+        "${build_script_manifest_dir",
+        "${workspace",
+        "${target",
+    ]
+    .iter()
+    .any(|root| {
+        memchr::memmem::find_iter(text, root.as_bytes())
+            .any(|start| has_numbered_short_name(up_to_next_path(&text[start + root.len()..])))
+    })
+}
+
+/// `text`, which starts inside a path, up to the end of its line or the start
+/// of another absolute path. A space or a comma alone may belong to the path.
+fn up_to_next_path(text: &[u8]) -> &[u8] {
+    let line = text.split(|byte| *byte == b'\n').next().unwrap_or(text);
+    let end = (1..line.len()).find(|&index| {
+        let next = &line[index..];
+        (line[index - 1].is_ascii_whitespace() || b"\"';,|=".contains(&line[index - 1]))
+            && (next.starts_with(b"${")
+                || next.starts_with(br"\\")
+                || (next.len() > 2
+                    && next[0].is_ascii_alphabetic()
+                    && next[1] == b':'
+                    && matches!(next[2], b'\\' | b'/')))
+    });
+    &line[..end.unwrap_or(line.len())]
+}
+
+/// Whether `text` holds the `~1` of a numbered 8.3 short name.
+fn has_numbered_short_name(text: &[u8]) -> bool {
+    text.windows(2)
+        .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
+}
+
+/// Whether normalizing `stream` would leave one of `paths` to be restored as
+/// written. Each is marked in the same pass that rewrites the roots, longest
+/// first, so a path under another root is seen before that root replaces its
+/// start, and a path that is itself a root is still rewritten.
+fn names_unmapped_path(stream: &[u8], mappings: &[PathMapping], paths: &[String]) -> bool {
+    const MARKER: &str = "mbx_unmapped_path";
+    let mut marked = with_resolved_root_aliases(mappings);
+    marked.extend(paths.iter().map(|path| PathMapping::new(path, MARKER)));
+    let opening = format!("${{{MARKER}");
+    let count = |text: &[u8]| {
+        text.windows(opening.len())
+            .filter(|window| *window == opening.as_bytes())
+            .count()
+    };
+    // Only what the rewrite adds: a script may print the marker's text itself.
+    count(&normalize_output_text(stream, &marked)) > count(stream)
+}
+
 fn publish(action: &CacheDigest, action_bytes: &[u8], stdout: &[u8], stderr: &[u8]) -> Result<()> {
     let out_dir = PathBuf::from(
         std::env::var_os("OUT_DIR").ok_or_else(|| eyre::eyre!("build script has no OUT_DIR"))?,
@@ -2788,7 +3013,7 @@ fn execution_profile(out_dir: &Path, mappings: &[PathMapping]) -> String {
         None => {
             let mappings = mappings
                 .iter()
-                .filter(|mapping| mapping.placeholder != "build_script_out_dir")
+                .filter(|mapping| !mapping.placeholder.starts_with("build_script_out_dir"))
                 .cloned()
                 .collect::<Vec<_>>();
             normalize_environment_value(&out_dir.to_string_lossy(), &mappings)
@@ -2825,7 +3050,33 @@ fn build_script_mappings_with_env(
         ));
         mappings.push(PathMapping::new(cargo_home, "cargo_home"));
     }
+    if cfg!(windows) {
+        let short = short_name_mappings(&mappings, crate::util::short_spelling);
+        mappings.extend(short);
+    }
     mappings
+}
+
+/// A mapping for each root's 8.3 short name. `aws-lc-sys` prints its `OUT_DIR`
+/// that way to stay under `MAX_PATH`, and the text has to come back as the
+/// receiving checkout's short name.
+///
+/// A root without a short name is mapped as it is, because a result stored
+/// where it had one still has to be restored. These go after the ordinary
+/// mappings, which win where both are spelled alike.
+fn short_name_mappings(
+    mappings: &[PathMapping],
+    short_spelling: impl Fn(&Path) -> Option<PathBuf>,
+) -> Vec<PathMapping> {
+    mappings
+        .iter()
+        .map(|mapping| {
+            PathMapping::new(
+                short_spelling(&mapping.root).unwrap_or_else(|| mapping.root.clone()),
+                format!("{}:short", mapping.placeholder),
+            )
+        })
+        .collect()
 }
 
 fn normalize_environment_value(value: &str, mappings: &[PathMapping]) -> String {
@@ -3886,6 +4137,171 @@ mod tests {
 
         assert!(needles.contains(&out_dir.to_string_lossy().into_owned()));
         assert!(needles.contains(&managed.join("out").to_string_lossy().into_owned()));
+    }
+
+    #[test]
+    fn embedded_roots_are_found_however_a_script_writes_them() {
+        let root = r#"C:\work "a"\package"#;
+        let roots = [("CARGO_MANIFEST_DIR", BTreeSet::from([root.to_string()]))];
+        for written in [
+            root.to_string(),
+            // `{:?}`, which also escapes the quotes.
+            format!("include_str!({:?});", format!(r"{root}\data.txt")),
+            root.replace('\\', r"\\"),
+            root.replace('\\', "/"),
+            serde_json::to_string(root).unwrap(),
+        ] {
+            let out_dir = tempfile::tempdir().unwrap();
+            std::fs::write(out_dir.path().join("generated.rs"), &written).unwrap();
+            let (found, _) = search_output_tree(out_dir.path(), &roots, None).unwrap();
+            assert_eq!(found, ["CARGO_MANIFEST_DIR"], "{written}");
+        }
+
+        // `{:?}` escapes a control character differently from JSON.
+        let root = "/work/\u{1b}/package";
+        let roots = [("CARGO_MANIFEST_DIR", BTreeSet::from([root.to_string()]))];
+        let out_dir = tempfile::tempdir().unwrap();
+        std::fs::write(out_dir.path().join("generated.rs"), format!("{root:?}")).unwrap();
+        let (found, _) = search_output_tree(out_dir.path(), &roots, None).unwrap();
+        assert_eq!(found, ["CARGO_MANIFEST_DIR"]);
+    }
+
+    #[test]
+    fn a_short_named_root_is_restored_as_the_receivers_short_name() {
+        let mappings = |out_dir: &str, short: Option<&str>| {
+            let mut mappings = vec![
+                PathMapping::new(out_dir, "build_script_out_dir"),
+                PathMapping::new("/registry", "cargo_registry"),
+            ];
+            let short = short_name_mappings(&mappings, |path| {
+                (path == Path::new(out_dir))
+                    .then(|| short.map(PathBuf::from))
+                    .flatten()
+            });
+            mappings.extend(short);
+            mappings
+        };
+        let donor = mappings("/checkout-one/build/out", Some("/CHECKO~1/build/out"));
+        let printed = b"cargo:root=/CHECKO~1/build/out\ncargo:lib=/checkout-one/build/out/lib\n\
+            cargo:src=/registry/src\n";
+        let stored = normalize_output_text_with_aliases(printed, &donor);
+        assert_eq!(
+            String::from_utf8_lossy(&stored),
+            "cargo:root=${build_script_out_dir:short}\ncargo:lib=${build_script_out_dir}/lib\n\
+             cargo:src=${cargo_registry}/src\n"
+        );
+
+        let restored = |receiver: &[PathMapping]| {
+            String::from_utf8(denormalize_output_text(&stored, receiver)).unwrap()
+        };
+        assert_eq!(
+            restored(&mappings(
+                "/checkout-two/build/out",
+                Some("/CHECKO~2/build/out")
+            )),
+            "cargo:root=/CHECKO~2/build/out\ncargo:lib=/checkout-two/build/out/lib\n\
+             cargo:src=/registry/src\n"
+        );
+        // A volume without short names.
+        assert_eq!(
+            restored(&mappings("/two/build/out", None)),
+            "cargo:root=/two/build/out\ncargo:lib=/two/build/out/lib\ncargo:src=/registry/src\n"
+        );
+    }
+
+    #[test]
+    fn a_short_name_that_only_labels_an_archive_member_is_portable() {
+        let short = r"C:\work\CHECKO~1";
+        let long = r"C:\work\checkout-one";
+        let roots = [(
+            "OUT_DIR",
+            BTreeSet::from([short.to_string(), long.to_string()]),
+        )];
+        let archive = |label: &str, object: &str| {
+            let mut bytes = b"!<arch>\n".to_vec();
+            for (name, body) in [("/", "abc"), ("//", label), ("/0", object)] {
+                bytes.extend(
+                    format!(
+                        "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                        0,
+                        "",
+                        "",
+                        0,
+                        body.len()
+                    )
+                    .bytes(),
+                );
+                bytes.extend(body.bytes());
+                bytes.extend((body.len() % 2 == 1).then_some(b'\n'));
+            }
+            bytes
+        };
+        let found = |bytes: &[u8]| {
+            let out_dir = tempfile::tempdir().unwrap();
+            std::fs::write(out_dir.path().join("generated"), bytes).unwrap();
+            let (found, _) = search_output_tree(out_dir.path(), &roots, None).unwrap();
+            !found.is_empty()
+        };
+
+        assert!(!found(&archive(&format!("{short}\\a.obj\0"), "object")));
+        assert!(found(&archive("a.obj\0", short)));
+        assert!(found(&archive(&format!("{long}\\a.obj\0"), "object")));
+        assert!(found(short.as_bytes()));
+    }
+
+    #[test]
+    fn a_short_name_below_a_checkout_root_is_not_portable() {
+        for text in [
+            r"cargo:root=${target}\debug\build\AWS-LC~1\out",
+            r"cargo:include=${build_script_out_dir:short}\GENERA~1",
+            "cargo:include=${workspace:slash}/VENDOR~1/include",
+            r"cargo:include=${build_script_out_dir}\generated headers\VERYL~1\include",
+            r"cargo:include=C:\tool;${target}\it's, here\VERYL~1",
+        ] {
+            assert!(names_short_child(text.as_bytes()), "{text}");
+        }
+        for text in [
+            r"cargo:include=${build_script_out_dir:short}\include",
+            r"cargo:include=${cargo_registry}\src\INDEXC~1.IO-\AWS-LC~1.0",
+            r"cargo:flags=-I ${target}\a -I ${cargo_registry}\src\INDEXC~1.IO-",
+            "cargo:root=${target}/debug\ncargo:tool=C:/PROGRA~1/tool",
+            r"cargo:root=${target}\a;C:\PROGRA~1\tool",
+        ] {
+            assert!(!names_short_child(text.as_bytes()), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_unmapped_path_under_another_root_is_still_seen() {
+        let mappings = [
+            PathMapping::new("/physical", "target"),
+            PathMapping::new("/logical/checkout", "build_script_manifest_dir"),
+        ];
+        let paths = ["/physical/checkout".to_string()];
+        let names = |text: &str| names_unmapped_path(text.as_bytes(), &mappings, &paths);
+
+        assert!(names("cargo:rustc-env=HERE=/physical/checkout/data"));
+        assert!(!names("cargo:rustc-env=HERE=/logical/checkout/data"));
+        assert!(!names("cargo:rustc-env=HERE=/physical/other"));
+        assert!(!names("cargo:warning=${mbx_unmapped_path}"));
+        // A path that is a root itself is rewritten as that root.
+        let root = ["/physical".to_string()];
+        assert!(!names_unmapped_path(b"/physical/x", &mappings, &root));
+    }
+
+    #[test]
+    fn verbatim_prefixes_are_removed_from_drive_and_share_paths() {
+        assert_eq!(
+            without_verbatim_prefix(r"\\?\C:\work").as_deref(),
+            Some(r"C:\work")
+        );
+        assert_eq!(
+            without_verbatim_prefix(r"\\?\UNC\server\share").as_deref(),
+            Some(r"\\server\share")
+        );
+        // A volume name is not a path without its prefix.
+        assert_eq!(without_verbatim_prefix(r"\\?\Volume{0}\work"), None);
+        assert_eq!(without_verbatim_prefix("/work"), None);
     }
 
     #[test]

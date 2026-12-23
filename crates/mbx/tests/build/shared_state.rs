@@ -38,6 +38,50 @@ fn edit_base(project: &Path, value: u32) {
     .unwrap();
 }
 
+/// A module [`edit_base`] does not change, so that there is an object for the
+/// next compilation to reuse.
+fn add_unedited_module(project: &Path) {
+    let source = project.join("base/src/lib.rs");
+    let mut text = std::fs::read_to_string(&source).unwrap();
+    text.push_str("pub mod unedited { pub fn value() -> u32 { 7 } }\n");
+    std::fs::write(source, text).unwrap();
+}
+
+/// How many objects in the newest session of `krate` are older than the session
+/// itself: rustc links a reused object from the imported state, and writes a
+/// rebuilt one after creating its session. Equal times could be either, so they
+/// do not count.
+fn reused_objects(store: &Path, krate: &str) -> usize {
+    let modified = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+    let prefix = format!("{krate}-");
+    let locks = find_files(&store.join("incremental"), |path| {
+        path.extension()
+            .is_some_and(|extension| extension == "lock")
+            && path.parent().is_some_and(|parent| {
+                parent
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+            })
+    });
+    let lock = locks
+        .iter()
+        .max_by_key(|path| modified(path))
+        .expect("a session lock");
+    let session = lock.file_stem().unwrap().to_string_lossy().into_owned();
+    let objects = find_files(lock.parent().unwrap(), |path| {
+        path.extension().is_some_and(|extension| extension == "o")
+            && path.parent().is_some_and(|parent| {
+                parent
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&session))
+            })
+    });
+    objects
+        .iter()
+        .filter(|object| modified(object) < modified(lock))
+        .count()
+}
+
 fn run_above(project: &Path) -> String {
     let binary = format!("target/debug/above{}", std::env::consts::EXE_SUFFIX);
     let output = Command::new(project.join(binary))
@@ -827,6 +871,152 @@ fn state_from_another_checkout_path_warns_once_and_is_not_used() {
 }
 
 /// CI turns the mode on unless the setting turns it off.
+/// Whether this rustc can be remapped: `-Zremap-cwd-prefix` carries state
+/// only where rustc leaves a finished session untouched.
+fn rustc_remaps_carried_state() -> bool {
+    let output = Command::new("rustc").arg("-vV").output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let release = text
+        .lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .unwrap();
+    let mut numbers = release.split(['.', '-']);
+    let prerelease = release.ends_with("-nightly") || release.ends_with("-dev");
+    let major: u32 = numbers.next().unwrap().parse().unwrap();
+    let minor: u32 = numbers.next().unwrap().parse().unwrap();
+    (major, minor) > (1, 100) || ((major, minor) == (1, 100) && !prerelease)
+}
+
+#[test]
+fn shared_incremental_any_path_carries_state_to_another_checkout() {
+    if !rustc_remaps_carried_state() {
+        return;
+    }
+    let store = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let anywhere = [
+        SHARED[0],
+        SHARED[1],
+        ("MBX_SHARED_INCREMENTAL_ANY_PATH", "1"),
+    ];
+    write_shared_project(first.path());
+    add_unedited_module(first.path());
+    let (seed, _) = build_with(
+        first.path(),
+        store.path(),
+        &reports.path().join("seed.json"),
+        &anywhere,
+    );
+    assert_eq!(
+        seed["shared_state_packed_units"].as_u64(),
+        Some(3),
+        "{seed}"
+    );
+
+    write_shared_project(second.path());
+    forget_private_state(store.path());
+    edit_base(second.path(), 21);
+    add_unedited_module(second.path());
+    let (moved, stderr) = build_with(
+        second.path(),
+        store.path(),
+        &reports.path().join("moved.json"),
+        &anywhere,
+    );
+    assert!(warnings(&stderr).is_empty(), "{stderr}");
+    assert_restored(&moved, 3);
+    for krate in ["base", "above"] {
+        let states = incremental_states_of(store.path(), krate);
+        assert_eq!(
+            states.last().unwrap()["source"],
+            "fetched",
+            "{krate} should start from the other checkout's state: {states:?}"
+        );
+    }
+    assert_eq!(run_above(second.path()), "42");
+    assert!(
+        reused_objects(store.path(), "base") > 0,
+        "rustc should reuse the unedited module's object"
+    );
+    // Cargo passed an absolute `--out-dir`, and the dep-info says so whatever
+    // rustc itself was given.
+    let mut directories = vec![second.path().join("target")];
+    let mut outputs = Vec::new();
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                directories.push(path);
+            } else if name.starts_with("base-") && name.ends_with(".d") {
+                let text = std::fs::read_to_string(path).unwrap();
+                outputs.extend(
+                    text.lines()
+                        // `# env-dep:` comments can hold a colon too.
+                        .filter(|line| !line.starts_with('#'))
+                        .filter_map(|line| Some(line.split_once(": ")?.0.to_string())),
+                );
+            }
+        }
+    }
+    assert!(
+        !outputs.is_empty() && outputs.iter().all(|path| Path::new(path).is_absolute()),
+        "{outputs:#?}"
+    );
+
+    // Without the setting the same store's results have other keys, and its
+    // state is not this build's to use.
+    fresh_runner(second.path(), store.path());
+    let (plain, stderr) = build_with(
+        second.path(),
+        store.path(),
+        &reports.path().join("plain.json"),
+        &SHARED,
+    );
+    assert_eq!(plain["hits"].as_u64(), Some(0), "{plain}");
+    assert_restored(&plain, 0);
+    assert!(warnings(&stderr).is_empty(), "{stderr}");
+}
+
+/// A crate that reads the variable mbx sets for the flag must see the build's
+/// environment, so it compiles again without the remap.
+#[test]
+fn shared_incremental_any_path_hides_its_bootstrap_variable() {
+    if !rustc_remaps_carried_state() {
+        return;
+    }
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let anywhere = [
+        SHARED[0],
+        SHARED[1],
+        ("MBX_SHARED_INCREMENTAL_ANY_PATH", "1"),
+    ];
+    write_shared_project(project.path());
+    std::fs::write(
+        project.path().join("above/src/main.rs"),
+        "fn main() { println!(\"{:?}\", option_env!(\"RUSTC_BOOTSTRAP\")); }\n",
+    )
+    .unwrap();
+    // A crate that does not compile while the variable is set.
+    std::fs::write(
+        project.path().join("base/src/lib.rs"),
+        "const _: () = assert!(option_env!(\"RUSTC_BOOTSTRAP\").is_none());\n\
+         pub fn value() -> u32 { 0 }\n",
+    )
+    .unwrap();
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("seed.json"),
+        &anywhere,
+    );
+    assert_eq!(run_above(project.path()), "None");
+}
+
 #[test]
 fn shared_incremental_is_on_in_ci_unless_turned_off() {
     let project = tempfile::tempdir().unwrap();

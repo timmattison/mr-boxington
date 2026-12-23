@@ -122,6 +122,28 @@ configuration does not copy the cache to the new disk; expect a cold cache.
 See [Change target placement](/managed-targets#change-target-placement) before
 moving managed targets to another disk.
 
+### Time Machine snapshots on macOS
+
+Time Machine keeps local snapshots of each volume it backs up, for about 24
+hours. A snapshot covers the whole volume, including folders excluded from
+backups, so space that mbx frees in `~/Library/Caches/mbx` can stay in use until
+the snapshots that hold it expire. List them with
+`tmutil listlocalsnapshots /`.
+
+To avoid this, put the cache on its own APFS volume. Add the volume in Disk
+Utility, exclude it in Time Machine's settings, and set `cache_dir` to a
+directory on it:
+
+```toml
+cache_dir = "/Volumes/mbx/cache"
+```
+
+Managed targets move with `cache_dir` unless `target.root` is an absolute path. On
+a different volume from the old ones, the next build starts with an empty target
+directory; see [Change target placement](/managed-targets#change-target-placement).
+Your checkouts can stay where they are; see
+[Checkouts on another volume](/managed-targets#checkouts-on-another-volume).
+
 ## Containers sharing a cache
 
 Compiler shims are executable wrappers, not cached build artifacts, but by
@@ -346,9 +368,9 @@ priority = "normal"      # or "low"
 
 A repository may check in a `.mbx.toml` containing only these settings:
 
-- `incremental`, `eager_incremental`, `shared_incremental`, `share_out_dir`,
-  `share_workspace_root`, `build_script_execution`, `cc`, and
-  `wrap_existing_wrapper`
+- `incremental`, `eager_incremental`, `shared_incremental`,
+  `shared_incremental_any_path`, `share_out_dir`, `share_workspace_root`,
+  `build_script_execution`, `cc`, and `wrap_existing_wrapper`
 - `linker.default` and `linker.profiles`, with any
   [selector](/linkers#selectors) except `path:`
 - `scheduler.enabled`, `scheduler.cpus`, `scheduler.reserve_cpus`,

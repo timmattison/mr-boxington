@@ -267,13 +267,22 @@ targets can otherwise repeat the same dependency compilations. With mbx, a
 compilation identical to one already running against the same cache directory
 waits for that one to finish and tries to restore its result from the cache.
 
-For Rust builds orchestrated by mbx, this deduplication applies only to packages
-that are not workspace members. Vendored dependencies remain eligible.
-Workspace crates still reuse completed cache results, but a cache miss goes
-directly to the permit pool. Different worktrees editing the same workspace
-crate therefore do not wait behind each other's compiler invocations.
-Standalone compiler wrappers skip deduplication for Cargo's explicitly selected
-packages; identifying all workspace members requires a build session.
+A workspace member waits under a stricter rule, because edited worktrees pass
+it the same arguments. It waits only for a build whose crate has the same action
+key, predicted from an earlier compile of it, so builds with different sources
+compile at once. It also has to compile without incremental state: a restored
+result carries none, so a crate that keeps state compiles it instead of
+waiting. Learned incremental builds keep state for workspace crates by default,
+so this mostly applies with
+[`shared_incremental = false`](/configuration#shared-incremental), to
+dependencies of the selected packages with
+[`baseline_primary_only`](/configuration#baseline-primary-only), and to builds
+that mbx compiles without incremental state. If the first compile leaves nothing
+to restore, no waiting build queues behind another. Waiting on a workspace crate
+works between builds on one machine only, not through a cache server. Vendored
+dependencies that are not workspace members follow the dependency rule.
+Standalone compiler wrappers cannot identify all workspace members; that needs a
+build session.
 
 Compilations with the same arguments can still read different source files,
 for example in two external path dependencies with different edits. When the
@@ -303,10 +312,13 @@ and native links start with two. The share is the memory budget divided by the
 CPU budget. Link history replaces that guess; a new link uses the heaviest of
 this machine's recent links. Each test binary has its own crate name, so this
 window helps a cold `cargo test --no-run` whose links have no per-crate history.
+A program that has never been linked is not charged less than the two-share
+guess on the strength of other links. While one build links such a program,
+other builds wait to link it until that link ends. Neither applies with memory
+scheduling off.
 A compilation the Linux OOM killer stops is recorded heavier than it measured,
 so its retry runs with more room. These are scheduling estimates, not operating
-system memory limits. Compiler memory use is measured only on Unix; Windows
-keeps the unmeasured guesses.
+system memory limits.
 
 The pool size, memory budget, and priority are settings; see
 [machine-wide compile scheduling](/scheduling#machine-wide-compile-scheduling).
@@ -335,9 +347,13 @@ is published, without its state. Under the
 default in CI, mbx stores them with the state they were compiled with, under
 keys that results compiled without it never share.
 
-A proc macro's dependents are keyed by the compilation that produced it, not
-by the bytes of its library, because two links of the same macro need not be
-identical. mbx leaves a `.mbx-action` file beside each proc macro it builds or
+A proc macro's dependents are keyed by the compilation that produced it and the
+crate metadata rustc embedded in its library, not by all of the library's bytes,
+because two links of the same macro need not be identical. The metadata holds
+the crate hash that rustc checks when it loads a dependent. That hash can depend
+on where the macro was compiled, so a workspace proc macro compiled separately
+in two checkouts does not share its dependents. One restored from the cache
+does. mbx leaves a `.mbx-action` file beside each proc macro it builds or
 restores, except one compiled with private incremental state. A library without
 one, or one rebuilt since without mbx, is keyed by its bytes.
 

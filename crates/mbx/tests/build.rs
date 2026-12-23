@@ -607,6 +607,82 @@ fn a_cargo_alias_for_fix_compiles_its_primary_unit_through_the_cache() {
     );
 }
 
+/// `cargo clippy --fix` runs clippy-driver on the crates it fixes without the
+/// shim, so outputs an earlier hit linked read-only have to be writable before
+/// Cargo starts.
+#[test]
+fn clippy_fix_rewrites_outputs_a_cache_hit_restored() {
+    if !Command::new(cargo())
+        .args(["clippy", "--version"])
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        return;
+    }
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    write_project(first.path());
+    write_project(second.path());
+    let clippy = |project: &Path, report: &str, arguments: &[&str]| {
+        cargo_with(
+            project,
+            store.path(),
+            &reports.path().join(report),
+            arguments,
+            &[],
+        )
+    };
+
+    clippy(first.path(), "cold.json", &["clippy", "--offline"]);
+    let (warm, _) = clippy(second.path(), "warm.json", &["clippy", "--offline"]);
+    assert!(count(&warm, "hits") > 0, "clippy should restore: {warm}");
+    // A reflink restores a writable file, so make every filesystem start from
+    // the read-only output a hard link leaves.
+    // Clippy builds in a lane of its own below the target.
+    let mut pending = vec![second.path().join("target")];
+    let mut readonly = 0;
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "rmeta")
+            {
+                let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+                permissions.set_readonly(true);
+                std::fs::set_permissions(&path, permissions).unwrap();
+                readonly += 1;
+            }
+        }
+    }
+    assert!(readonly > 0, "clippy should leave metadata in the target");
+    // A build in the profile the lane left must not hold the lane up.
+    let profile = second.path().join("target/debug");
+    std::fs::create_dir_all(&profile).unwrap();
+    let lock = std::fs::File::create(profile.join(".cargo-lock")).unwrap();
+    lock.lock().unwrap();
+    let (finished, done) = std::sync::mpsc::channel();
+    let watchdog = std::thread::spawn(move || {
+        let waited = done
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .is_err();
+        drop(lock);
+        waited
+    });
+    // Fails the run itself if the restored metadata is still read-only.
+    clippy(
+        second.path(),
+        "fix.json",
+        &["clippy", "--offline", "--fix", "--allow-no-vcs"],
+    );
+    finished.send(()).unwrap();
+    assert!(!watchdog.join().unwrap(), "the fix waited for target/debug");
+}
+
 #[cfg(unix)]
 #[test]
 fn rustc_workspace_wrapper_is_preserved_without_becoming_the_compiler() {
@@ -11351,6 +11427,131 @@ fn workspace_compilation_skips_flight(as_dependency: bool) {
     assert!(warm["hits"].as_u64().unwrap() > 0, "{warm}\n{stderr}");
 }
 
+/// Two checkouts of one workspace wait for each other only when the workspace
+/// crate's inputs match and it compiles without incremental state.
+#[cfg(unix)]
+#[test]
+fn workspace_flights_are_shared_only_by_identical_stateless_compiles() {
+    use std::time::{Duration, Instant};
+
+    struct ReleaseCompiler(PathBuf);
+    impl Drop for ReleaseCompiler {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "");
+        }
+    }
+
+    // (learned incremental, the second checkout's edit, whether it waits)
+    let edit = "pub fn changed() -> u32 { 42 }\n";
+    let other = "pub fn changed() -> u32 { 43 }\n";
+    for (learned, second_edit, waits) in
+        [("0", edit, true), ("0", other, false), ("1", edit, false)]
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("store");
+        let first = directory.path().join("first");
+        let second = directory.path().join("second");
+        write_project(&first);
+        write_project(&second);
+        let wrapper = directory.path().join("gated-rustc");
+        std::fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+case " $* " in
+  *" --crate-name fixture "*)
+    : > "$TEST_GATE.entered"
+    while [ ! -e "$TEST_GATE.release" ]; do sleep 0.02; done
+    ;;
+esac
+exec "$TEST_REAL_RUSTC" "$@"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let real_rustc = which::which("rustc").unwrap();
+        let gate = |name: &str| directory.path().join(name);
+        let settings = |gate: &Path| {
+            [
+                ("MBX_LOG", "debug".to_string()),
+                ("MBX_TARGET_VIEWS", "0".to_string()),
+                ("MBX_SHARE_WORKSPACE_ROOT", "1".to_string()),
+                ("MBX_LEARNED_INCREMENTAL", learned.to_string()),
+                ("CARGO_INCREMENTAL", "0".to_string()),
+                ("RUSTC", wrapper.display().to_string()),
+                ("TEST_REAL_RUSTC", real_rustc.display().to_string()),
+                ("TEST_GATE", gate.display().to_string()),
+            ]
+        };
+        let command = |project: &Path, name: &str| {
+            let settings = settings(&gate(name));
+            let settings = settings
+                .each_ref()
+                .map(|(key, value)| (*key, value.as_str()));
+            let mut command = isolated_cargo_command(
+                mbx_command(),
+                project,
+                &store,
+                &gate(&format!("{name}.json")),
+                &["build", "--offline"],
+                &settings,
+            );
+            command
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(gate(&format!("{name}.stderr"))).unwrap());
+            command
+        };
+        let log = |name: &str| std::fs::read_to_string(gate(&format!("{name}.stderr"))).unwrap();
+        let open_gate = |name: &str| std::fs::write(gate(&format!("{name}.release")), "").unwrap();
+        let wait_for = |what: &str, done: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !done() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // The seed leaves the prediction both checkouts key their compile by.
+        open_gate("seed");
+        assert!(command(&first, "seed").status().unwrap().success());
+        std::fs::write(first.join("src/lib.rs"), edit).unwrap();
+        std::fs::write(second.join("src/lib.rs"), second_edit).unwrap();
+
+        let leader = BuildChildGuard::spawn_group(&mut command(&first, "leader")).unwrap();
+        let _release_leader = ReleaseCompiler(gate("leader.release"));
+        wait_for("the first compiler", &mut || {
+            gate("leader.entered").exists()
+        });
+        let mut follower = BuildChildGuard::spawn_group(&mut command(&second, "follower")).unwrap();
+        let _release_follower = ReleaseCompiler(gate("follower.release"));
+        if waits {
+            wait_for("the second build to join the flight", &mut || {
+                log("follower").contains("waiting for flight rustc-action-")
+            });
+            open_gate("leader");
+        } else {
+            // It reaches its own compiler while the first is still in its.
+            wait_for("the second compiler", &mut || {
+                gate("follower.entered").exists()
+            });
+        }
+        open_gate("follower");
+        wait_for("the second build", &mut || {
+            follower.try_wait().unwrap().is_some()
+        });
+        open_gate("leader");
+        for (child, name) in [(leader, "leader"), (follower, "follower")] {
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{}", log(name));
+        }
+        assert_eq!(
+            !gate("follower.entered").exists(),
+            waits,
+            "learned={learned}: {}",
+            log("follower")
+        );
+    }
+}
+
 /// A dependency waiter with different inputs must not serialize the builds behind it.
 /// With no new publication it must retain occupancy, so the next build can
 /// reuse its own result. Compiler and flight barriers make both cases exact.
@@ -11748,6 +11949,100 @@ fn a_dependent_hits_across_proc_macro_builds_that_differ_by_bytes() {
 
     assert_eq!(count(&stats, "misses"), 0, "{stats}");
     assert_eq!(count(&stats, "hits"), 1, "{stats}");
+}
+
+/// rustc gives a proc macro another crate hash in another directory, under the
+/// same key. A crate compiled against one copy must not be restored beside the
+/// other, which rustc refuses to load it with.
+#[test]
+fn a_dependent_is_not_restored_beside_a_proc_macro_with_another_crate_hash() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let one = directory.path().join("one");
+    let two = directory.path().join("two");
+    for project in [&one, &two] {
+        let write = |path: &str, contents: &str| {
+            let path = project.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"macros\", \"other\", \"user\"]\nresolver = \"2\"\n",
+        );
+        write(
+            "macros/Cargo.toml",
+            "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+        );
+        write(
+            "macros/src/lib.rs",
+            "#[proc_macro]\npub fn answer(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    \"42\".parse().unwrap()\n}\n",
+        );
+        for name in ["other", "user"] {
+            write(
+                &format!("{name}/Cargo.toml"),
+                &format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmacros = {{ path = \"../macros\" }}\n"
+                ),
+            );
+            write(
+                &format!("{name}/src/lib.rs"),
+                "pub use macros::answer;\npub const ANSWER: u8 = macros::answer!();\n",
+            );
+        }
+        write(
+            "user/tests/it.rs",
+            "#[test]\nfn answer() {\n    assert_eq!(user::ANSWER, user::answer!());\n}\n",
+        );
+        generate_lockfile(project);
+    }
+    let build = |project: &Path, arguments: &[&str]| {
+        let arguments = [&["build", "--offline"], arguments].concat();
+        // Target views would take the target directories away with the store.
+        cargo_with(
+            project,
+            &store,
+            &directory.path().join("report.json"),
+            &arguments,
+            &[
+                ("MBX_TARGET_VIEWS", "0"),
+                ("MBX_LEARNED_INCREMENTAL", "0"),
+                ("MBX_SHARED_INCREMENTAL", "0"),
+            ],
+        )
+        .0
+    };
+    build(&one, &["-p", "other"]);
+    // The store is evicted, but the first checkout keeps the macro it built.
+    std::fs::rename(&store, directory.path().join("evicted")).unwrap();
+    build(&two, &["-p", "other"]);
+    // Without a record the dependents are keyed by bytes, which would avoid the
+    // bad restore without reading the metadata of a real library.
+    let record = |project: &Path| -> serde_json::Value {
+        let records = find_files(&project.join("target"), |path| {
+            file_name_is(path, |name| name.ends_with(".mbx-action"))
+                && path.to_string_lossy().contains("macros")
+        });
+        assert_eq!(records.len(), 1, "{records:?}");
+        serde_json::from_slice(&std::fs::read(&records[0]).unwrap()).unwrap()
+    };
+    let (first, second) = (record(&one), record(&two));
+    assert_eq!(first["action"], second["action"]);
+    assert!(first["metadata"].is_object() || first["metadata"].is_string());
+    assert_ne!(first["metadata"], second["metadata"]);
+    // A crate the store has never seen is unconsulted rather than missed.
+    let compiled = |stats: &serde_json::Value| count(stats, "misses") + count(stats, "unconsulted");
+    let stats = build(&one, &["-p", "user"]);
+    assert_eq!(count(&stats, "hits"), 0, "{stats}");
+    assert_eq!(compiled(&stats), 1, "{stats}");
+    let stats = build(&two, &["--tests"]);
+    assert_eq!(count(&stats, "hits"), 0, "{stats}");
+    assert!(compiled(&stats) > 0, "{stats}");
+    // Beside the macro it was compiled against, the same crate is restored.
+    std::fs::remove_dir_all(two.join("target")).unwrap();
+    let stats = build(&two, &["-p", "user"]);
+    assert_eq!(count(&stats, "hits"), 2, "{stats}");
+    assert_eq!(compiled(&stats), 0, "{stats}");
 }
 
 /// A binary whose build script asks the MSVC linker to export symbols is

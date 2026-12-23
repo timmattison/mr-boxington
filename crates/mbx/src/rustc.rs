@@ -198,6 +198,9 @@ struct Compilation<'a> {
     /// (incremental identity, predictions, flights) avoid re-normalizing every
     /// `--extern` and required input path from scratch.
     invocation_digest: std::cell::OnceCell<CacheDigest>,
+    /// The action key of the last lookup that missed, for a workspace crate's
+    /// flight; see [`join_flight`].
+    missed: std::cell::RefCell<Option<CacheDigest>>,
 }
 
 impl Compilation<'_> {
@@ -420,6 +423,7 @@ fn compile_cached(
         linker: linker_for(&invocation, rustc)?,
         incremental_state: None,
         invocation_digest: std::cell::OnceCell::new(),
+        missed: Default::default(),
     };
     // Verification may select a consumer of an unsampled private artifact,
     // and Cargo may also retain such an artifact from an earlier build. The
@@ -484,9 +488,31 @@ fn compile_cached(
     let carry_state = lookup_first == LookupFirst::EagerPublish;
     // A baseline is stored the same way, without its state.
     let publish_eager = carry_state || lookup_first == LookupFirst::Baseline;
+    // With `shared_incremental_any_path`, a unit that carries state compiles
+    // with its working directory remapped, so the state fits any checkout.
+    let cwd_remap = (carry_state
+        && wrapper_argument.is_none()
+        && session::shared_incremental_any_path_requested())
+    .then(|| cwd_remap_for(rustc, &arguments, invocation.crate_name()))
+    .flatten();
+    // What the compiler is given beside that flag. The key is not affected.
+    let remapped = cwd_remap.map(|remap| {
+        let (arguments, prefix) = portable.for_cwd_remap(&arguments, &working_dir);
+        let out_dir = RelativeOutDir::new(arguments, &working_dir, invocation.target());
+        (remap, out_dir, prefix)
+    });
     if publish_eager || workspace_baseline {
-        compilation.incremental_state = Some(incremental::STATE_GENERATION.into());
+        compilation.incremental_state = Some(if cwd_remap.is_some() {
+            // Its debug info differs from a result compiled without the flag.
+            let suffix = incremental::archive::CWD_REMAP_SUFFIX;
+            format!("{}{suffix}", incremental::STATE_GENERATION)
+        } else {
+            incremental::STATE_GENERATION.into()
+        });
     }
+    // Whether the state this compilation leaves was compiled remapped. Unlike
+    // the key, it follows what the compiler was actually given.
+    let mut cwd_remapped = cwd_remap.is_some();
     let hot_after_lookup = if lookup_first == LookupFirst::No {
         None
     } else {
@@ -565,6 +591,9 @@ fn compile_cached(
                 }
             }
             Ok(None) => {
+                compilation
+                    .missed
+                    .replace(Some(candidates.publishable().digest.clone()));
                 // The fast plan already measured this unit for this compile.
                 if !learned.backstop_rejected && hot_after_lookup.is_none() {
                     learned = plan_learned_reuse(&compilation, &discovered, &[], learned_enabled);
@@ -687,8 +716,16 @@ fn compile_cached(
             ChangedEnvironment::Edit,
         );
     }
+    // A workspace crate that now compiles with private state publishes nothing
+    // another checkout could restore, so it must not keep one waiting.
+    if learned.engaged() && flight.as_ref().is_some_and(|flight| flight.workspace) {
+        flight = None;
+    }
     let mut remote_claim = None;
     if let Some(flight) = &flight
+        // A fleet promise is claimed by invocation, before any input is
+        // hashed, so edited checkouts would wait on each other's edits.
+        && !flight.workspace
         // Incremental artifacts are deliberately never published, so they
         // must not acquire a fleet lease whose promise they cannot fulfill.
         && !learned.engaged()
@@ -794,7 +831,7 @@ fn compile_cached(
         && let Some(unit) = learned.directory.clone()
         && !incremental::holds_finished_session(&unit)
     {
-        match fetch_shared_state(&compilation, &unit) {
+        match fetch_shared_state(&compilation, &unit, cwd_remapped) {
             Ok(PreviousState::Absent) => {}
             Ok(PreviousState::Restored(metrics)) => {
                 // The event row says where this compilation's state came
@@ -842,6 +879,7 @@ fn compile_cached(
         && !private_inputs
         && !learned.engaged()
         && incremental_flag.is_none()
+        && cwd_remap.is_none()
         && wrapper_argument.is_none()
         // A wrapper the project runs this inside has controls (a lock, a
         // memory limit) that a build server would not honor.
@@ -871,16 +909,25 @@ fn compile_cached(
     // it is about to perform, not to the overlap this snapshot detects.
     let required_inputs = invocation.required_inputs_in(&working_dir);
     let source = working_dir.join(invocation.source());
-    let input_snapshots = crate::util::snapshot_compiler_inputs(
+    let mut input_snapshots = crate::util::snapshot_compiler_inputs(
         required_inputs.iter().map(PathBuf::as_path),
         Some(&source),
     );
-    let compilation_started = SystemTime::now();
+    let mut compilation_started = SystemTime::now();
     let compiler_timer = Instant::now();
     let mut command = compiler_command(rustc, wrapper_argument);
-    command.args(&arguments).current_dir(&working_dir);
+    command
+        .args(
+            remapped
+                .as_ref()
+                .map_or(&arguments, |(_, out_dir, _)| &out_dir.arguments),
+        )
+        .current_dir(&working_dir);
     if let Some(flag) = &incremental_flag {
         command.arg(flag);
+    }
+    if let Some((remap, _, prefix)) = &remapped {
+        remap.apply(&mut command, prefix);
     }
     if let Some(permit) = &permit {
         permit.mark_held(&mut command);
@@ -916,6 +963,12 @@ fn compile_cached(
     // it is about to replace.
     let forwarded = session::forward_compiler_notifications_requested();
     let mut deferred = forwarded && retry_out_dir.is_some();
+    // A crate can read the bootstrap variable and then has to compile again
+    // without it, so Cargo must not give dependents this attempt's metadata.
+    let bootstrapped = cwd_remap.is_some_and(|remap| remap.bootstrap);
+    // Whether Cargo has heard nothing of the output being held back, so that
+    // releasing it includes the artifact notifications.
+    let mut unsent = false;
     // An earlier hit may have linked these very paths to the store's objects,
     // which are read-only so that nothing rewrites them in place. rustc would
     // refuse them rather than overwrite them.
@@ -1002,9 +1055,12 @@ fn compile_cached(
             // server's attempt, and treats hearing it twice as an error. Then
             // nothing is forwarded live, and everything but the announcements
             // is released below like a deferred run's.
-            let live = forwarded && !announced;
+            let live = forwarded && !announced && !bootstrapped;
             if announced {
                 deferred = true;
+            } else if forwarded && bootstrapped {
+                deferred = true;
+                unsent = true;
             }
             let output = crate::phase_timing::measure("compiler", || {
                 run_compiler_with(
@@ -1016,10 +1072,54 @@ fn compile_cached(
                 )
             })
             .wrap_err("failed to execute rustc")?;
-            (output, None)
+            // A crate that fails only while the variable is set may stop
+            // before rustc writes its dep-info; its diagnostic names it.
+            if bootstrapped
+                && (reads_bootstrap(&working_dir.join(&outputs.dep_info))
+                    || (!output.status.success() && names_bootstrap(&output.stderr)))
+            {
+                session::report_shim_debug(&format!(
+                    "{} reads RUSTC_BOOTSTRAP; compiling it again without the remap",
+                    invocation.crate_name()
+                ));
+                cwd_remapped = false;
+                // The first attempt's snapshot would blame this one for an
+                // edit made while that attempt ran.
+                input_snapshots = crate::util::snapshot_compiler_inputs(
+                    required_inputs.iter().map(PathBuf::as_path),
+                    Some(&source),
+                );
+                compilation_started = SystemTime::now();
+                let mut command = compiler_command(rustc, wrapper_argument);
+                command.args(&arguments).current_dir(&working_dir);
+                if let Some(flag) = &incremental_flag {
+                    command.arg(flag);
+                }
+                if let Some(permit) = &permit {
+                    permit.mark_held(&mut command);
+                }
+                let output = crate::phase_timing::measure("compiler", || {
+                    run_compiler_with(&mut command, false, false, eligible, &portable.mappings)
+                })
+                .wrap_err("failed to execute rustc")?;
+                deferred = forwarded;
+                unsent = forwarded && !announced;
+                (output, None)
+            } else {
+                (output, None)
+            }
         }
     };
     let local_run = local_run.finish();
+    // Done here because every exit below can end the process without running
+    // destructors, which would leave the rewritten response files behind.
+    if let Some((_, out_dir, _)) = remapped
+        && let Err(error) = out_dir.finish(&working_dir.join(&outputs.dep_info))
+    {
+        session::report_shim_debug(&format!(
+            "dep-info still names its outputs relatively: {error}"
+        ));
+    }
     // This process reaped rustc, and rustc reaped its linker, so the growth of
     // the children's total is the compiler process tree's. A build server
     // reports the same for the compiler it ran.
@@ -1034,7 +1134,7 @@ fn compile_cached(
     if deferred && retry_out_dir.is_none() {
         // No retry: release the diagnostics held back, so that from here on
         // the output counts as forwarded like any other.
-        let _ = replay_unforwarded(&output);
+        let _ = release_held(&output, unsent);
     }
     if let Some(original) = retry_out_dir {
         // The first attempt's snapshot would blame the retry for an edit made
@@ -1059,15 +1159,16 @@ fn compile_cached(
             run_compiler(&mut retry, false, eligible, &[])
         });
         let retry_run = retry_run.finish();
-        let own_permit = permit.is_some();
-        drop(permit);
         let final_output = match &retried {
             Ok(result) if result.status.success() || result.status.code().is_none() => result,
             // Preserve the primary diagnostic if writable OUT_DIR did not
             // help. Do not expose speculative artifacts from either attempt.
             _ => &output,
         };
+        // Before the release, as below.
         crate::scheduler::record_compiler_memory(&demand, &final_output.status);
+        let own_permit = permit.is_some();
+        drop(permit);
         // Only the retry's own run is timed; the attempt it replaced failed.
         // It ran Cargo's arguments without mbx's incremental flag, so its
         // cores belong to that compile mode, not the one admitted.
@@ -1121,7 +1222,7 @@ fn compile_cached(
             return Ok(ExitCode::FAILURE);
         }
         if deferred && std::ptr::eq(final_output, &output) {
-            replay_unforwarded(final_output)?;
+            release_held(final_output, unsent)?;
         } else {
             replay_output(final_output)?;
         }
@@ -1134,14 +1235,18 @@ fn compile_cached(
         session::check_disk_after_compile();
         return Ok(exit_code(final_output.status));
     }
+    // What ran elsewhere used no memory or cores here, and the server keeps
+    // its own record; this process's children were only the connection.
+    // The peak is recorded before the permit is released, so that another
+    // copy of this program waiting for it reads it.
+    if !ran_remotely {
+        crate::scheduler::record_compiler_memory(&demand, &output.status);
+    }
     // Released before the outputs are read back and published: hashing and
     // storing cost I/O, not the CPU and memory the permit stands for.
     let own_permit = permit.is_some();
     drop(permit);
-    // What ran elsewhere used no memory or cores here, and the server keeps
-    // its own record; this process's children were only the connection.
     if !ran_remotely {
-        crate::scheduler::record_compiler_memory(&demand, &output.status);
         crate::scheduler::record_compiler_cpu(&demand, &output.status, local_run, own_permit);
     }
     let timing = CompileTiming {
@@ -1408,7 +1513,7 @@ fn compile_cached(
                         &candidates.literal
                     } else {
                         let state = if state_record_only {
-                            Some(StateToAttach::RecordOnly)
+                            Some(StateToAttach::RecordOnly { cwd_remapped })
                         } else {
                             learned
                                 .directory
@@ -1419,6 +1524,7 @@ fn compile_cached(
                                 .map(|directory| StateToAttach::Unit {
                                     directory,
                                     environment: &discovered.environment,
+                                    cwd_remapped,
                                 })
                         };
                         let (mappings, kind) = (&portable.mappings, unit_kind.as_deref());
@@ -1740,7 +1846,7 @@ fn run_compiler_deferring(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    crate::scheduler::note_compiler_spawned();
+    crate::scheduler::note_compiler_spawned(&child);
     if let Some(action) = &mut action {
         action.started();
     }
@@ -2049,8 +2155,8 @@ fn compile_execution_only_build_script(
         .wrap_err("failed to execute rustc")?;
     let run = run.finish();
     let own_permit = permit.is_some();
-    drop(permit);
     crate::scheduler::record_compiler_memory(&demand, &output.status);
+    drop(permit);
     crate::scheduler::record_compiler_cpu(&demand, &output.status, run, own_permit);
     session::record_compiler_invocation_with_metadata(
         "bypass",
@@ -2107,6 +2213,7 @@ fn compile_execution_only_build_script(
                     linker: linker_for(invocation, rustc)?,
                     incremental_state: None,
                     invocation_digest: std::cell::OnceCell::new(),
+                    missed: Default::default(),
                 };
                 Ok(
                     action_from_current_dep_info(&compilation, &outputs.dep_info)?
@@ -2565,6 +2672,259 @@ fn release_builds_sessions_from_scratch(rustc_version: &str) -> bool {
     }
 }
 
+/// The arguments of a compile that remaps its working directory, naming an
+/// output directory under it relative to it.
+///
+/// rustc hashes `--out-dir` into the incremental dependency graph, and rebuilds
+/// every codegen unit, without saying so, when it differs. Cargo passes an
+/// absolute one, which differs in every checkout.
+struct RelativeOutDir {
+    arguments: Vec<OsString>,
+    /// What `--out-dir` was rewritten to, and what Cargo passed.
+    rewritten: Option<(OsString, OsString)>,
+    /// Rewritten response files, kept until rustc has read them.
+    response_files: Vec<tempfile::TempPath>,
+}
+
+impl RelativeOutDir {
+    fn new(mut arguments: Vec<OsString>, working_dir: &Path, target: Option<&str>) -> Self {
+        let mut response_files = Vec::new();
+        let mut rewritten = None;
+        if !debug_info_names_out_dir(&profile_arguments(&arguments), target) {
+            rewritten = relativize_out_dir(&mut arguments, working_dir);
+            // Cargo moves a long command line into an `@argfile`.
+            for argument in &mut arguments {
+                let Some(path) = argument.to_str().and_then(|a| a.strip_prefix('@')) else {
+                    continue;
+                };
+                match relativized_response_file(Path::new(path), working_dir) {
+                    Ok(Some((file, out_dir))) => {
+                        rewritten = Some(out_dir);
+                        let mut flag = OsString::from("@");
+                        flag.push(&file);
+                        *argument = flag;
+                        response_files.push(file);
+                    }
+                    Ok(None) => {}
+                    Err(error) => session::report_shim_debug(&format!(
+                        "carried incremental state will not fit another checkout: {error}"
+                    )),
+                }
+            }
+        }
+        Self {
+            arguments,
+            rewritten,
+            response_files,
+        }
+    }
+
+    /// Call once rustc has exited: removes the rewritten response files, and
+    /// puts the absolute directory back into the dep-info's output names. That
+    /// file is cached and can be restored into another target layout, where
+    /// only an absolute path under the target directory is moved to match.
+    fn finish(self, dep_info: &Path) -> std::io::Result<()> {
+        drop(self.response_files);
+        let Some((relative, absolute)) = self.rewritten else {
+            return Ok(());
+        };
+        let (Some(relative), Some(absolute)) = (relative.to_str(), absolute.to_str()) else {
+            return Ok(());
+        };
+        let text = match std::fs::read_to_string(dep_info) {
+            Ok(text) => text,
+            // A compile that failed early wrote none.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let restored: String = text
+            .split_inclusive('\n')
+            .map(|line| match line.strip_prefix(relative) {
+                // rustc writes an output's name unescaped, before its inputs.
+                Some(rest) if rest.starts_with(['/', '\\']) && rest.contains(": ") => {
+                    format!("{absolute}{rest}")
+                }
+                _ => line.to_string(),
+            })
+            .collect();
+        if restored != text {
+            // Atomically: a write cut short would leave a dep-info that names
+            // too few inputs, and publication reads it next.
+            crate::util::write_advisory(dep_info, restored.as_bytes())
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    }
+}
+
+/// Outside Apple platforms, unpacked debug info finds each `.dwo` file by the
+/// path rustc wrote it to, and a debugger cannot follow a relative one from
+/// another directory. ld64 records absolute object paths either way.
+fn debug_info_names_out_dir(arguments: &[OsString], target: Option<&str>) -> bool {
+    let apple = target.map_or(cfg!(target_os = "macos"), |target| {
+        target.contains("-apple-")
+    });
+    !apple
+        && arguments.iter().any(|argument| {
+            argument.to_str().is_some_and(|argument| {
+                argument
+                    .replace('_', "-")
+                    .ends_with("split-debuginfo=unpacked")
+            })
+        })
+}
+
+/// Rewrite an `--out-dir` under `working_dir` as a path relative to it, and
+/// return the new value with the one it replaced.
+fn relativize_out_dir(
+    arguments: &mut [OsString],
+    working_dir: &Path,
+) -> Option<(OsString, OsString)> {
+    let relative = |value: &Path| {
+        let path = value.strip_prefix(working_dir).ok()?;
+        Some(if path.as_os_str().is_empty() {
+            OsString::from(".")
+        } else if path.as_os_str().as_encoded_bytes().starts_with(b"@") {
+            // As an argument of its own this would name a response file.
+            Path::new(".").join(path).into_os_string()
+        } else {
+            path.as_os_str().to_owned()
+        })
+    };
+    let mut changed = None;
+    let mut value_follows = false;
+    for argument in arguments {
+        let replacement = if std::mem::take(&mut value_follows) {
+            relative(Path::new(argument)).map(|value| (value.clone(), value, argument.clone()))
+        } else if argument == "--out-dir" {
+            value_follows = true;
+            None
+        } else {
+            argument
+                .to_str()
+                .and_then(|argument| argument.strip_prefix("--out-dir="))
+                .and_then(|absolute| {
+                    let value = relative(Path::new(absolute))?;
+                    let mut flag = OsString::from("--out-dir=");
+                    flag.push(&value);
+                    Some((flag, value, OsString::from(absolute)))
+                })
+        };
+        if let Some((replacement, value, absolute)) = replacement {
+            *argument = replacement;
+            changed = Some((value, absolute));
+        }
+    }
+    changed
+}
+
+/// A response file rewritten by [`relativized_response_file`], and what
+/// [`relativize_out_dir`] replaced in it.
+type RewrittenResponseFile = (tempfile::TempPath, (OsString, OsString));
+
+/// A copy of a response file with its `--out-dir` made relative, or `None` when
+/// there is nothing in it to change.
+fn relativized_response_file(
+    path: &Path,
+    working_dir: &Path,
+) -> std::io::Result<Option<RewrittenResponseFile>> {
+    let mut lines: Vec<OsString> = std::fs::read_to_string(path)?
+        .lines()
+        .map(OsString::from)
+        .collect();
+    let Some(out_dir) = relativize_out_dir(&mut lines, working_dir) else {
+        return Ok(None);
+    };
+    let mut file = tempfile::NamedTempFile::new()?;
+    for line in lines {
+        file.write_all(line.as_encoded_bytes())?;
+        file.write_all(b"\n")?;
+    }
+    Ok(Some((file.into_temp_path(), out_dir)))
+}
+
+/// How `shared_incremental_any_path` compiles a unit that carries state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CwdRemap {
+    /// The compiler needs `RUSTC_BOOTSTRAP` to accept the flag.
+    bootstrap: bool,
+}
+
+impl CwdRemap {
+    /// Add the flag to one rustc command, after its other arguments, mapping
+    /// the working directory to `prefix`.
+    fn apply(self, command: &mut Command, prefix: &str) {
+        command.arg(format!("-Zremap-cwd-prefix={prefix}"));
+        if self.bootstrap {
+            command.env("RUSTC_BOOTSTRAP", "1");
+            // Last, so no earlier list lets the crate turn on a feature.
+            command.arg("-Zallow-features=");
+        }
+    }
+}
+
+/// Whether this compilation can be remapped, and how.
+fn cwd_remap_for(rustc: &OsStr, arguments: &[OsString], crate_name: &str) -> Option<CwdRemap> {
+    let identity = compiler_identity(rustc).ok()?;
+    let arguments = profile_arguments(arguments);
+    // A build script's binary is keyed by the action that compiled it.
+    if session::is_cargo_build_script(crate_name) && session::compiles_only_a_binary(&arguments) {
+        return None;
+    }
+    cwd_remap_policy(
+        &identity.rustc_version,
+        &arguments,
+        std::env::var_os("RUSTC_BOOTSTRAP").is_some(),
+    )
+}
+
+/// Only compilers that leave a finished session untouched qualify, the same as
+/// for state at opt-level 1. A `RUSTC_BOOTSTRAP` the build already set is left
+/// to mean what it says, and on stable a `-Z` flag of the build's own must keep
+/// failing as it does without mbx.
+fn cwd_remap_policy(
+    rustc_version: &str,
+    arguments: &[OsString],
+    bootstrap_set: bool,
+) -> Option<CwdRemap> {
+    if bootstrap_set || !release_builds_sessions_from_scratch(rustc_version) {
+        return None;
+    }
+    let release = rustc_version.split_whitespace().nth(1)?;
+    let bootstrap = !release.ends_with("-nightly") && !release.ends_with("-dev");
+    let unstable = arguments.iter().enumerate().any(|(index, argument)| {
+        let argument = argument.to_string_lossy();
+        let flag = match argument.strip_prefix("-Z") {
+            Some("") => arguments
+                .get(index + 1)
+                .map(|flag| flag.to_string_lossy().into_owned()),
+            Some(flag) => Some(flag.to_string()),
+            None => None,
+        };
+        // A remap the build asked for itself is left as it is.
+        flag.is_some_and(|flag| bootstrap || flag.starts_with("remap-cwd-prefix"))
+    });
+    (!unstable).then_some(CwdRemap { bootstrap })
+}
+
+/// Whether the dep-info says the crate read `RUSTC_BOOTSTRAP` through `env!`
+/// or `option_env!`.
+fn reads_bootstrap(dep_info: &Path) -> bool {
+    std::fs::read_to_string(dep_info).is_ok_and(|text| {
+        text.lines().any(|line| {
+            line.strip_prefix("# env-dep:RUSTC_BOOTSTRAP")
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+        })
+    })
+}
+
+/// Whether a compiler's diagnostics mention `RUSTC_BOOTSTRAP`.
+fn names_bootstrap(stderr: &[u8]) -> bool {
+    stderr
+        .windows(b"RUSTC_BOOTSTRAP".len())
+        .any(|window| window == b"RUSTC_BOOTSTRAP")
+}
+
 /// Whether a `-C` switch's value leaves it off, as rustc reads a boolean.
 fn is_off_switch(value: &str) -> bool {
     matches!(value, "n" | "no" | "off" | "false")
@@ -2721,37 +3081,6 @@ fn bypassed_unit_keeps_incremental_state(arguments: &[OsString], bypass: Bypass)
                 !(session::is_cargo_build_script(&name)
                     && session::compiles_only_a_binary(arguments))
             }))
-}
-
-/// Unlink the outputs of a compilation that runs outside the cache.
-///
-/// A unit that bypasses now may have been cached by an earlier build of the
-/// same target directory: a link that was cached then and is not now
-/// (`cache_links` turned off), or a search path that has since become
-/// unshareable. With `store_hardlink`, what that build left is the store's
-/// read-only object, and rustc refuses it: "output file ... is not
-/// writeable". See [`crate::materialize::clear_linked_outputs`].
-///
-/// Best effort: arguments that do not parse name no outputs mbx ever linked.
-pub(crate) fn clear_linked_outputs_of(arguments: &[OsString]) {
-    let Ok(working_dir) = std::env::current_dir() else {
-        return;
-    };
-    let Ok(invocation) =
-        RustcInvocation::parse_with(arguments, ParseOptions::caching_native_links(true))
-    else {
-        return;
-    };
-    let Ok(outputs) = invocation.outputs(&working_dir) else {
-        return;
-    };
-    crate::materialize::clear_linked_outputs(
-        outputs
-            .files
-            .iter()
-            .chain(std::iter::once(&outputs.dep_info))
-            .map(PathBuf::as_path),
-    );
 }
 
 /// The flag that gives an uncacheable workspace unit private incremental
@@ -3741,6 +4070,9 @@ fn restore_prediction_payload(
             Ok(Some(cached))
         }
         None => {
+            compilation
+                .missed
+                .replace(Some(candidates.publishable().digest.clone()));
             // A plan an earlier lookup already made carries this checkout's
             // churn record; replacing it would only repeat the work.
             if learned.record.is_none() {
@@ -4306,30 +4638,65 @@ fn record_prediction(
     }
 }
 
+/// How long the compilation behind this invocation's prediction took.
+fn predicted_compiler_duration(invocation: &CacheDigest) -> Option<std::time::Duration> {
+    let responses = session::request_agent(&[AgentRequest::FindActionPrediction {
+        task: prediction_task(invocation),
+        invocation: invocation.clone(),
+    }])
+    .ok()?;
+    let Some(AgentResponse::ActionPrediction {
+        prediction: Some(prediction),
+    }) = responses.into_iter().next()
+    else {
+        return None;
+    };
+    let payload: RustcInputPrediction = serde_json::from_str(&prediction.payload).ok()?;
+    (payload.compiler_duration_ns > 0)
+        .then(|| std::time::Duration::from_nanos(payload.compiler_duration_ns))
+}
+
 /// The machine-wide flight this compilation occupies, and the invocation
-/// digest that keys it.
+/// digest its prediction is recorded under.
 struct InvocationFlight {
     flight: crate::scheduler::Flight,
     invocation: CacheDigest,
+    /// Whether this is a workspace crate's flight, keyed by action.
+    workspace: bool,
 }
 
-/// Join the flight for a dependency outside the workspace, when one can be keyed.
+/// Join the flight for this compilation, when one can be keyed.
 ///
-/// Workspace crates still use cache lookups and scheduler admission, but edits
-/// in different worktrees must not wait behind the same invocation arguments.
-/// `None` also covers an invocation whose digest cannot be built or a machine
-/// with scheduling off.
+/// A dependency outside the workspace is keyed by its invocation. Edited
+/// checkouts pass a workspace crate the same arguments, so its flight is keyed
+/// by the action key the lookup missed: builds wait only for one whose
+/// predicted inputs match theirs. A crate that compiles with incremental state
+/// joins no flight, since a restored result carries none.
+///
+/// `None` also covers a workspace crate with nothing to predict its inputs
+/// from, an invocation whose digest cannot be built, and a machine with
+/// scheduling off.
 fn join_flight(compilation: &Compilation<'_>) -> Option<InvocationFlight> {
-    if session::workspace::compiling_member() {
-        return None;
-    }
     let invocation = compilation.invocation_digest().ok()?;
-    let flight = crate::scheduler::flight(
-        "rustc",
-        &invocation.hash,
-        compilation.invocation.crate_name(),
-    )?;
-    Some(InvocationFlight { flight, invocation })
+    let crate_name = compilation.invocation.crate_name();
+    let workspace = session::workspace::compiling_member();
+    let flight = if workspace {
+        let missed = compilation.missed.borrow().clone()?;
+        // A lookup keyed from dep-info read no prediction, so fetch the
+        // duration here: it sets how long a waiter waits for a new key.
+        crate::scheduler::workspace_flight(
+            &missed.hash,
+            crate_name,
+            predicted_compiler_duration(&invocation),
+        )?
+    } else {
+        crate::scheduler::flight("rustc", &invocation.hash, crate_name)?
+    };
+    Some(InvocationFlight {
+        flight,
+        invocation,
+        workspace,
+    })
 }
 
 /// Restore through the prediction a flight left behind.
@@ -5487,8 +5854,9 @@ const PORTABLE_ENVIRONMENT: &[&str] = &["OUT_DIR"];
 struct Portable {
     /// Path mappings for this compilation, ordered as keys need them.
     mappings: Vec<PathMapping>,
-    /// Flags appended to the real rustc invocation, one per remapped value.
-    arguments: Vec<OsString>,
+    /// The `--remap-path-prefix` flags appended to the real rustc invocation,
+    /// as the path each replaces and what replaces it.
+    remaps: Vec<(PathBuf, String)>,
     /// Cargo's invalidation inputs, captured before OUT_DIR is stabilized.
     build_script_inputs: Option<crate::build_script::CompilationInputs>,
 }
@@ -5519,7 +5887,7 @@ impl Portable {
     fn detect(working_dir: &Path, target_output: Option<&Path>, target: Option<&str>) -> Self {
         let mut portable = Self {
             mappings: PathMapping::ordered(&path_mappings(working_dir, target_output, target)),
-            arguments: Vec::new(),
+            remaps: Vec::new(),
             build_script_inputs: None,
         };
         // Before the values below, because rustc takes the last mapping that
@@ -5543,11 +5911,7 @@ impl Portable {
             else {
                 continue;
             };
-            let mut flag = OsString::from("--remap-path-prefix=");
-            flag.push(&value);
-            flag.push("=");
-            flag.push(&placeholder);
-            portable.arguments.push(flag);
+            portable.remaps.push((value.into(), placeholder));
         }
         portable
     }
@@ -5578,11 +5942,10 @@ impl Portable {
         else {
             return;
         };
-        let mut flag = OsString::from("--remap-path-prefix=");
-        flag.push(&mapping.root);
-        flag.push("=");
-        flag.push(format!("${{{}}}", mapping.placeholder));
-        self.arguments.push(flag);
+        self.remaps.push((
+            mapping.root.clone(),
+            format!("${{{}}}", mapping.placeholder),
+        ));
     }
 
     /// Give the workspace root a placeholder that names this checkout.
@@ -5611,9 +5974,52 @@ impl Portable {
 
     fn applied_to(&self, arguments: &[OsString]) -> Vec<OsString> {
         let mut applied = arguments.to_vec();
-        applied.extend(self.arguments.iter().cloned());
+        applied.extend(self.remaps.iter().map(remap_flag));
         applied
     }
+
+    /// The arguments of a compile that also remaps its working directory, and
+    /// what to remap that directory to. `applied` is what [`Self::applied_to`]
+    /// returned, possibly with more arguments after it.
+    ///
+    /// rustc discards incremental state when a `--remap-path-prefix` differs,
+    /// and one naming a path under the working directory differs in every
+    /// checkout. The working directory's own remap takes precedence over those
+    /// flags, so they are left out. When that directory is the shared
+    /// workspace root, the remap records its placeholder, as the flag did.
+    fn for_cwd_remap(
+        &self,
+        applied: &[OsString],
+        working_dir: &Path,
+    ) -> (Vec<OsString>, &'static str) {
+        const WORKSPACE: &str = "${workspace}";
+        let shares_working_dir = self.remaps.iter().any(|(_, to)| to == WORKSPACE)
+            && normalize_mapped_path(working_dir, working_dir, &self.mappings)
+                .is_ok_and(|path| path == WORKSPACE);
+        // A flag spelling the directory some other way stays: the working
+        // directory's remap would not cover a path written that way.
+        let dropped: Vec<OsString> = self
+            .remaps
+            .iter()
+            .filter(|(from, _)| from.starts_with(working_dir))
+            .map(remap_flag)
+            .collect();
+        let arguments = applied
+            .iter()
+            .filter(|argument| !dropped.contains(argument))
+            .cloned()
+            .collect();
+        let prefix = if shares_working_dir { WORKSPACE } else { "." };
+        (arguments, prefix)
+    }
+}
+
+fn remap_flag((from, to): &(PathBuf, String)) -> OsString {
+    let mut flag = OsString::from("--remap-path-prefix=");
+    flag.push(from);
+    flag.push("=");
+    flag.push(to);
+    flag
 }
 
 fn path_mappings(
@@ -5823,6 +6229,16 @@ fn replay_output(output: &Output) -> Result<()> {
     replay_bytes(&output.stdout, &output.stderr)
 }
 
+/// Release output that was held back: all of it if `unsent`, and otherwise
+/// without the artifact notifications, which Cargo has already had.
+fn release_held(output: &Output, unsent: bool) -> Result<()> {
+    if unsent {
+        replay_output(output)
+    } else {
+        replay_unforwarded(output)
+    }
+}
+
 /// A line of the JSON message stream that tells Cargo a crate's metadata or
 /// code is ready.
 fn is_artifact_notification(line: &[u8]) -> bool {
@@ -5842,6 +6258,345 @@ fn replay_unforwarded(output: &Output) -> Result<()> {
         .copied()
         .collect();
     replay_bytes(&output.stdout, &stderr)
+}
+
+/// Unlink what an earlier restore linked where a compilation about to run
+/// outside the cache will write, as [`crate::materialize::clear_linked_outputs`]
+/// does for a cached one.
+///
+/// A bypass may be for arguments the parser does not model, so the paths are
+/// read off the command line here rather than asked of [`RustcInvocation`].
+/// `described` is the command line with any `@argfile` expanded.
+pub(crate) fn clear_linked_outputs_before_bypass(rustc: &OsStr, described: &[OsString]) {
+    let mut arguments = described.to_vec();
+    arguments.extend(declared_in_source(rustc, described));
+    let outputs = bypassed_output_paths(&arguments);
+    crate::materialize::clear_linked_outputs(outputs.iter().map(PathBuf::as_path));
+}
+
+/// The `--crate-name` and `--crate-type` that only the source declares, as
+/// arguments. rustc is asked, since attributes can be conditional. Cargo
+/// passes both, so only a compiler run by hand pays for this.
+fn declared_in_source(rustc: &OsStr, described: &[OsString]) -> Vec<OsString> {
+    let has = |flag: &str| {
+        described.iter().any(|argument| {
+            argument.to_str().is_some_and(|argument| {
+                argument
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+            })
+        })
+    };
+    let names_crate = has("--crate-name");
+    let names_type = has("--crate-type") || has("--test");
+    // Without a source file there is nothing to ask about, and asking about
+    // standard input would consume what the compilation is to read.
+    let has_source = described.iter().any(|argument| {
+        let argument = argument.to_string_lossy();
+        !argument.starts_with('-') && argument.ends_with(".rs")
+    });
+    if names_crate && names_type || !has_source {
+        return Vec::new();
+    }
+    let Ok(output) = std::process::Command::new(rustc)
+        .args(described)
+        .args(["--print=crate-name", "--print=file-names"])
+        .stdin(std::process::Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let output = String::from_utf8_lossy(&output.stdout);
+    let mut lines = output.lines();
+    let mut declared = Vec::new();
+    if let Some(name) = lines.next().filter(|_| !names_crate) {
+        declared.extend(["--crate-name".into(), name.into()]);
+    }
+    if !names_type {
+        let aix = cfg!(target_os = "aix")
+            || described
+                .iter()
+                .any(|argument| argument.to_string_lossy().contains("-aix"));
+        for file in lines {
+            // Kinds that write the same files need not be told apart.
+            let kind = match Path::new(file).extension().and_then(OsStr::to_str) {
+                Some("rlib") => "rlib",
+                // AIX names its dynamic libraries `.a` too.
+                Some("a") if aix => "staticlib,dylib",
+                Some("a" | "lib") => "staticlib",
+                Some("so" | "dylib" | "dll") => "dylib",
+                _ => "bin",
+            };
+            declared.extend(["--crate-type".into(), kind.into()]);
+        }
+    }
+    declared
+}
+
+/// The files a restore may have linked that rustc writes for `arguments`.
+/// Some need not exist.
+fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
+    let mut out_dir = None;
+    let mut explicit = None;
+    let mut crate_name = None;
+    let mut extra_filename = String::new();
+    let mut source_stem = None;
+    let mut emits = Vec::new();
+    let mut crate_types = Vec::new();
+    let mut test = false;
+    let mut target = None;
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let Some(argument) = argument.to_str() else {
+            continue;
+        };
+        let (flag, attached) = match argument.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+            _ => match argument.strip_prefix("-o") {
+                Some(path) if !path.is_empty() => ("-o", Some(path)),
+                _ => (argument, None),
+            },
+        };
+        let mut value = || {
+            attached
+                .map(OsString::from)
+                .or_else(|| arguments.next().cloned())
+        };
+        match flag {
+            "--out-dir" => out_dir = value().map(PathBuf::from),
+            "-o" => explicit = value().map(PathBuf::from),
+            "--crate-name" => crate_name = value().and_then(|name| name.into_string().ok()),
+            "--emit" => {
+                let kinds = value().and_then(|kinds| kinds.into_string().ok());
+                emits.extend(kinds.iter().flat_map(|kinds| kinds.split(',')).map(|emit| {
+                    match emit.split_once('=') {
+                        Some((kind, path)) => (kind.to_owned(), Some(PathBuf::from(path))),
+                        None => (emit.to_owned(), None),
+                    }
+                }));
+            }
+            "--crate-type" => {
+                let kinds = value().and_then(|kinds| kinds.into_string().ok());
+                crate_types.extend(
+                    kinds
+                        .iter()
+                        .flat_map(|kinds| kinds.split(','))
+                        .map(str::to_owned),
+                );
+            }
+            "--test" => test = true,
+            "--target" => target = value().and_then(|target| target.into_string().ok()),
+            // Their operand is not the source file, however it is spelled.
+            "--allow"
+            | "--cap-lints"
+            | "--cfg"
+            | "--check-cfg"
+            | "--color"
+            | "--deny"
+            | "--diagnostic-width"
+            | "--edition"
+            | "--env-set"
+            | "--error-format"
+            | "--explain"
+            | "--extern"
+            | "--forbid"
+            | "--force-warn"
+            | "--json"
+            | "--print"
+            | "--remap-path-prefix"
+            | "--remap-path-scope"
+            | "--sysroot"
+            | "--warn"
+            | "-A"
+            | "-D"
+            | "-F"
+            | "-L"
+            | "-W"
+            | "-Z"
+            | "-l" => {
+                value();
+            }
+            _ => {
+                // What names the outputs when `--crate-name` is absent.
+                if !argument.starts_with('-') && argument.ends_with(".rs") {
+                    source_stem = Path::new(argument)
+                        .file_stem()
+                        .and_then(OsStr::to_str)
+                        .map(|stem| stem.replace('-', "_"));
+                }
+                let codegen = match argument {
+                    "-C" | "--codegen" => arguments.next().and_then(|value| value.to_str()),
+                    _ => argument
+                        .strip_prefix("--codegen=")
+                        .or_else(|| argument.strip_prefix("-C")),
+                };
+                if let Some(value) =
+                    codegen.and_then(|codegen| codegen.strip_prefix("extra-filename="))
+                {
+                    extra_filename = value.to_owned();
+                }
+            }
+        }
+    }
+    if emits.is_empty() {
+        emits.push(("link".to_owned(), None));
+    }
+    // rustc builds a program when nothing says otherwise, though an attribute
+    // in the source may ask for a library.
+    if test {
+        crate_types = vec!["bin".to_owned()];
+    } else if crate_types.is_empty() {
+        crate_types = vec!["bin".to_owned(), "lib".to_owned()];
+    }
+    // The last request for a kind is the one rustc follows.
+    let mut seen = std::collections::HashSet::new();
+    emits.reverse();
+    emits.retain(|(kind, _)| seen.insert(kind.clone()));
+    emits.reverse();
+    // `-o` names the file of the one emit without a path of its own. With
+    // several, rustc adapts the name for each, and with none, ignores it.
+    let unnamed = emits.iter().filter(|(_, path)| path.is_none()).count();
+    let mut directory = out_dir.unwrap_or_default();
+    let mut stem = crate_name
+        .or(source_stem)
+        .map(|name| format!("{name}{extra_filename}"));
+    // Libraries keep this name even where `-o` renames the other outputs.
+    let library_stem = stem.clone();
+    let mut paths = Vec::new();
+    if let Some(explicit) = explicit.filter(|_| unnamed > 0) {
+        // `-o -` is standard output.
+        stem = None;
+        if explicit.as_os_str() != "-" {
+            if unnamed == 1 {
+                paths.push(explicit);
+            } else {
+                directory = explicit.parent().map(PathBuf::from).unwrap_or_default();
+                stem = explicit
+                    .file_stem()
+                    .and_then(OsStr::to_str)
+                    .map(|stem| format!("{stem}{extra_filename}"));
+            }
+        }
+    }
+    for (kind, path) in emits {
+        if let Some(path) = path {
+            if path.as_os_str() != "-" {
+                paths.push(path);
+            }
+            continue;
+        }
+        let Some(stem) = stem.as_deref() else {
+            continue;
+        };
+        let names = match kind.as_str() {
+            "dep-info" => vec![format!("{stem}.d")],
+            "metadata" => vec![format!("lib{stem}.rmeta")],
+            "link" => crate_types
+                .iter()
+                .flat_map(|crate_type| {
+                    let stem = match crate_type.as_str() {
+                        "bin" => stem,
+                        _ => library_stem.as_deref().unwrap_or(stem),
+                    };
+                    link_output_names(crate_type, stem, target.as_deref())
+                })
+                .collect(),
+            _ => continue,
+        };
+        paths.extend(names.into_iter().map(|name| directory.join(name)));
+    }
+    paths
+}
+
+/// What linking a `crate_type` for `target`, or else the host, may write, with
+/// what an MSVC link writes beside it. A target specification file, or a name
+/// that shows no known system, says too little, so it gets every suffix.
+fn link_output_names(crate_type: &str, stem: &str, target: Option<&str>) -> Vec<String> {
+    let target = target.unwrap_or(if cfg!(target_env = "msvc") {
+        "windows-msvc"
+    } else if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_vendor = "apple") {
+        "apple"
+    } else if cfg!(target_os = "aix") {
+        "aix"
+    } else {
+        "unix"
+    });
+    // A custom target may also be named without its file, which rustc then
+    // finds along `RUST_TARGET_PATH` or in the sysroot.
+    let specification = format!("{target}.json");
+    let custom = target.ends_with(".json")
+        || std::env::var_os("RUST_TARGET_PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|path| path.join(&specification).is_file())
+        })
+        || ![
+            "aix",
+            "android",
+            "apple",
+            "bsd",
+            "cygwin",
+            "emscripten",
+            "fuchsia",
+            "illumos",
+            "linux",
+            "none",
+            "redox",
+            "solaris",
+            "uefi",
+            "unix",
+            "wasm",
+            "windows",
+        ]
+        .iter()
+        .any(|system| target.contains(system));
+    let windows = custom || target.contains("windows") || target.contains("cygwin");
+    let wasm = custom || target.contains("wasm") || target.contains("emscripten");
+    let uefi = custom || target.contains("uefi");
+    let apple = custom || target.contains("apple");
+    let aix = custom || target.contains("aix");
+    let unix = custom || !(windows || wasm || uefi || apple || aix);
+    let names = match crate_type {
+        "lib" | "rlib" => vec![(true, format!("lib{stem}.rlib"))],
+        "staticlib" => vec![
+            // MSVC names a static library `.lib` alone.
+            (custom || !target.contains("msvc"), format!("lib{stem}.a")),
+            (windows, format!("{stem}.lib")),
+        ],
+        "dylib" | "cdylib" | "proc-macro" => vec![
+            (unix, format!("lib{stem}.so")),
+            (apple, format!("lib{stem}.dylib")),
+            // AIX names its dynamic libraries `.a`.
+            (aix, format!("lib{stem}.a")),
+            (windows, format!("{stem}.dll")),
+            (windows, format!("{stem}.dll.lib")),
+            (windows, format!("{stem}.dll.exp")),
+            (windows, format!("{stem}.pdb")),
+            (wasm, format!("{stem}.wasm")),
+        ],
+        "bin" => vec![
+            (unix || apple || aix, stem.to_owned()),
+            (windows, format!("{stem}.exe")),
+            (windows, format!("{stem}.lib")),
+            (windows, format!("{stem}.exp")),
+            (windows || uefi, format!("{stem}.pdb")),
+            (uefi, format!("{stem}.efi")),
+            (wasm, format!("{stem}.wasm")),
+            (
+                custom || target.contains("emscripten"),
+                format!("{stem}.js"),
+            ),
+            (custom || target.contains("-vita-"), format!("{stem}.elf")),
+        ],
+        _ => Vec::new(),
+    };
+    names
+        .into_iter()
+        .filter_map(|(written, name)| written.then_some(name))
+        .collect()
 }
 
 /// Whether the store and a restore may share `path` with the target directory
@@ -6184,9 +6939,10 @@ enum StateToAttach<'a> {
     Unit {
         directory: &'a Path,
         environment: &'a BTreeMap<String, Option<String>>,
+        cwd_remapped: bool,
     },
     /// Only the record of this checkout, naming no packed state.
-    RecordOnly,
+    RecordOnly { cwd_remapped: bool },
 }
 
 /// A unit's state record, and the packed state it names, ready to publish
@@ -6224,15 +6980,16 @@ fn attach_state<'o>(
 ) -> Result<Option<AttachedState>> {
     let started = Instant::now();
     let workspace_root = state_workspace_root()?;
-    let (unit, environment) = match state {
+    let (unit, environment, cwd_remapped) = match state {
         StateToAttach::Unit {
             directory,
             environment,
-        } => (directory, environment),
-        StateToAttach::RecordOnly => {
+            cwd_remapped,
+        } => (directory, environment, cwd_remapped),
+        StateToAttach::RecordOnly { cwd_remapped } => {
             let (directory, record) = state_directory(
                 staging,
-                &incremental::archive::describe(&workspace_root, None)?,
+                &incremental::archive::describe(&workspace_root, cwd_remapped, None)?,
             )?;
             blobs.push(record);
             blobs.push(directory.clone());
@@ -6246,7 +7003,7 @@ fn attach_state<'o>(
     let archive = staging.join(STATE_ARCHIVE_FILE);
     let mut file = std::fs::File::create(&archive)
         .wrap_err_with(|| format!("could not create {}", archive.display()))?;
-    if incremental::archive::pack_unit(unit, &workspace_root, &mut file)?.is_none() {
+    if incremental::archive::pack_unit(unit, &workspace_root, cwd_remapped, &mut file)?.is_none() {
         return Ok(None);
     }
     drop(file);
@@ -6260,7 +7017,7 @@ fn attach_state<'o>(
     let archive_digest = CacheDigest::blake3_file(&archive)?;
     let (directory, record) = state_directory(
         staging,
-        &incremental::archive::describe(&workspace_root, Some(&archive_digest))?,
+        &incremental::archive::describe(&workspace_root, cwd_remapped, Some(&archive_digest))?,
     )?;
     let report = PackedState {
         packed_bytes: archive_digest.size,
@@ -6316,7 +7073,11 @@ enum PreviousState {
 /// Anything simply not there, evicted or expired included, is
 /// [`PreviousState::Absent`]; an error means something was there and could
 /// not be read or unpacked, or the agent could not be asked.
-fn fetch_shared_state(compilation: &Compilation<'_>, unit: &Path) -> Result<PreviousState> {
+fn fetch_shared_state(
+    compilation: &Compilation<'_>,
+    unit: &Path,
+    cwd_remapped: bool,
+) -> Result<PreviousState> {
     let invocation = compilation.invocation_digest()?;
     let responses = session::request_agent(&[AgentRequest::FindActionPrediction {
         task: prediction_task(&invocation),
@@ -6365,11 +7126,13 @@ fn fetch_shared_state(compilation: &Compilation<'_>, unit: &Path) -> Result<Prev
     let workspace_root = state_workspace_root()?;
     let record =
         std::fs::read(&record).wrap_err_with(|| format!("could not read {}", record.display()))?;
-    let description = incremental::archive::check_description(&record, &workspace_root)?;
+    let description =
+        incremental::archive::check_description(&record, &workspace_root, cwd_remapped)?;
     match description.fit {
         incremental::archive::Fit::Usable => {}
         incremental::archive::Fit::OtherWorkspace { .. } => return Ok(PreviousState::OtherRoot),
-        incremental::archive::Fit::OtherStateFormat { .. } => return Ok(PreviousState::Absent),
+        incremental::archive::Fit::OtherStateFormat { .. }
+        | incremental::archive::Fit::OtherRemap => return Ok(PreviousState::Absent),
     }
     let Some(packed) = description.packed_state else {
         return Ok(PreviousState::Absent);
@@ -6386,6 +7149,7 @@ fn fetch_shared_state(compilation: &Compilation<'_>, unit: &Path) -> Result<Prev
         unit,
         compilation.invocation.crate_name(),
         &workspace_root,
+        cwd_remapped,
         &path,
     )? {
         incremental::archive::Unpacked::Restored { bytes } => {
