@@ -7065,6 +7065,98 @@ fn mapping_the_workspace_root_keeps_the_dependents_of_an_out_dir_reader_sharing(
     );
 }
 
+/// A proc macro is linked, so `MBX_CACHE_LINKS=0` leaves it out of the cache and
+/// each checkout compiles its own. `rustversion` is such a crate: its build
+/// script writes a file into `OUT_DIR` and the macro includes it. rustc hashes
+/// the names of a crate's source files into the crate hash, so without the
+/// `OUT_DIR` remapping the macro differs in every checkout and every crate that
+/// uses it misses.
+#[test]
+fn a_proc_macro_reading_out_dir_keeps_its_dependents_sharing_without_link_caching() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    // One copy of the macro for both checkouts, as a registry crate has.
+    let shared = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    write_out_dir_reading_proc_macro(&shared.path().join("macros"));
+    for checkout in [first.path(), second.path()] {
+        write_proc_macro_consumer(checkout, &shared.path().join("macros"));
+    }
+
+    let settings = [("MBX_CACHE_LINKS", "0")];
+    build_with(
+        first.path(),
+        store.path(),
+        &reports.path().join("first.json"),
+        &settings,
+    );
+    build_with(
+        second.path(),
+        store.path(),
+        &reports.path().join("second.json"),
+        &settings,
+    );
+
+    let outcomes = second_build_outcomes(store.path());
+    assert_eq!(
+        outcomes.get("consumer").map(String::as_str),
+        Some("hit"),
+        "the crate that uses the proc macro recompiled: {outcomes:?}"
+    );
+}
+
+/// A proc macro whose build script generates a source file that the macro
+/// includes from `OUT_DIR`, the shape of `rustversion`.
+fn write_out_dir_reading_proc_macro(directory: &Path) {
+    std::fs::create_dir_all(directory.join("src")).unwrap();
+    std::fs::write(
+        directory.join("Cargo.toml"),
+        "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("build.rs"),
+        "use std::{env, fs, path::PathBuf};\n\
+         fn main() {\n\
+             let out = PathBuf::from(env::var(\"OUT_DIR\").unwrap());\n\
+             fs::write(out.join(\"generated.rs\"), \"const VALUE: u32 = 7;\\n\").unwrap();\n\
+             println!(\"cargo:rerun-if-changed=build.rs\");\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("src/lib.rs"),
+        "extern crate proc_macro;\n\
+         use proc_macro::TokenStream;\n\
+         include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n\
+         #[proc_macro]\n\
+         pub fn seven(_input: TokenStream) -> TokenStream {\n\
+             VALUE.to_string().parse().unwrap()\n\
+         }\n",
+    )
+    .unwrap();
+}
+
+/// A crate that calls the macro of [`write_out_dir_reading_proc_macro`].
+fn write_proc_macro_consumer(directory: &Path, macros: &Path) {
+    std::fs::create_dir_all(directory.join("src")).unwrap();
+    std::fs::write(
+        directory.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmacros = {{ path = {:?} }}\n",
+            macros.display().to_string()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("src/lib.rs"),
+        "pub fn value() -> u32 {\n    macros::seven!()\n}\n",
+    )
+    .unwrap();
+    generate_lockfile(directory);
+}
+
 /// What the second checkout's build recorded for each crate it compiled.
 ///
 /// A stream is named for the millisecond its build started, so sorting the
