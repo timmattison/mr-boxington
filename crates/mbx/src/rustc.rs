@@ -300,13 +300,21 @@ fn compile_cached(
         && session::compiles_only_a_binary(scanned)
         && session::crate_name_argument(scanned)
             .is_some_and(|name| session::is_cargo_build_script(&name));
-    let options =
-        ParseOptions::caching_native_links(cache_native_links || execution_only_build_script)
-            .with_custom_target_search(custom_target_may_resolve(rustc, scanned));
+    // A proc macro is linked, so with link caching off it is not published or
+    // restored. It is still parsed and compiled with the path remapping: rustc
+    // hashes the names of a crate's source files into the crate hash, and a
+    // macro that includes a file from `OUT_DIR` would otherwise differ in every
+    // checkout, taking every crate that uses it out of the cache with it.
+    let remapped_only_proc_macro = !cache_native_links
+        && session::crate_name_argument(scanned)
+            .is_some_and(|name| compiles_a_proc_macro(scanned, &name));
+    let unpublished_link = execution_only_build_script || remapped_only_proc_macro;
+    let options = ParseOptions::caching_native_links(cache_native_links || unpublished_link)
+        .with_custom_target_search(custom_target_may_resolve(rustc, scanned));
     // Appended before anything parses: the debug-map rule inside the parser is
     // exactly what this flag satisfies, so an invocation that would bypass
     // without it has to carry it going in.
-    let arguments = with_oso_prefix(arguments, cache_native_links || execution_only_build_script);
+    let arguments = with_oso_prefix(arguments, cache_native_links || unpublished_link);
     let arguments = arguments.as_ref();
     let initial_invocation = RustcInvocation::parse_with_split_dwarf(arguments, options)?;
     // Keep Cargo's original OUT_DIR: stabilization moves generated sources to
@@ -364,8 +372,8 @@ fn compile_cached(
     let outputs = invocation.outputs(&working_dir)?;
 
     drop(setup);
-    if execution_only_build_script {
-        return compile_execution_only_build_script(
+    if unpublished_link {
+        return compile_unpublished_link(
             rustc,
             wrapper_argument,
             &arguments,
@@ -2105,9 +2113,13 @@ fn compiler_demand(
     (demand, flag)
 }
 
-/// Compile a build script whose native link cannot be action-cached, then
-/// install the execution-cache launcher keyed by its compilation action.
-fn compile_execution_only_build_script(
+/// Compile a native link that is not action-cached, with the remapped
+/// arguments a cached compilation gets, so its bytes do not name the checkout.
+///
+/// For a build script, then install the execution-cache launcher keyed by its
+/// compilation action. A proc macro needs nothing more: the crates that use it
+/// key on its bytes.
+fn compile_unpublished_link(
     rustc: &OsStr,
     wrapper_argument: Option<&OsStr>,
     arguments: &[OsString],
@@ -2186,7 +2198,7 @@ fn compile_execution_only_build_script(
             return Ok(ExitCode::FAILURE);
         }
         session::report_shim_warning(&format!(
-            "build-script inputs were not validated: {error:#}"
+            "the inputs of an uncached link were not validated: {error:#}"
         ));
     }
     // A discarded result returned above, keeping the earlier objects.
