@@ -2780,6 +2780,15 @@ fn names_unmapped_path(stream: &[u8], mappings: &[PathMapping], paths: &[String]
     count(&normalize_output_text(stream, &marked)) > count(stream)
 }
 
+/// Store the result of a run under `action`: the files of `OUT_DIR` and the
+/// two streams.
+///
+/// A script can give a different result in each run, for example when it
+/// names its outputs after their directory or prints in the order of its
+/// parallel compiles. The store keeps the first intact result of a key and
+/// refuses each different one. That refusal is not an error here: the stored
+/// result is a correct result of this key, so the caller goes on to record
+/// the prediction, and a later checkout restores the stored result.
 fn publish(action: &CacheDigest, action_bytes: &[u8], stdout: &[u8], stderr: &[u8]) -> Result<()> {
     let out_dir = PathBuf::from(
         std::env::var_os("OUT_DIR").ok_or_else(|| eyre::eyre!("build script has no OUT_DIR"))?,
@@ -2831,6 +2840,13 @@ fn publish(action: &CacheDigest, action_bytes: &[u8], stdout: &[u8], stderr: &[u
     for response in session::request_agent(&requests)? {
         match response {
             AgentResponse::Stored { .. } | AgentResponse::ActionStored { .. } => {}
+            AgentResponse::Error { message }
+                if message == mbx_cache_core::ACTION_CONFLICT_MESSAGE =>
+            {
+                session::report_shim_debug(&format!(
+                    "build-script result was not stored: {message}; another run's result for this key was kept"
+                ));
+            }
             AgentResponse::Error { message } => bail!(message),
             _ => bail!("cache agent returned an unexpected build-script store response"),
         }
