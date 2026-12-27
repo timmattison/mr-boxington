@@ -4688,6 +4688,126 @@ fn build_script_execution_and_out_dir_restore_across_checkouts() {
     assert!(count(&warm, "hits") >= 1, "build script should hit: {warm}");
 }
 
+/// The package whose build script gives a different result in each run.
+const UNSTABLE_PACKAGE: &str = "stamp";
+
+/// Write a workspace of empty library packages named `members`. When
+/// `UNSTABLE_PACKAGE` is a member, it gets a build script that counts its runs
+/// in `stamp/runs` and writes the time of the run into `OUT_DIR`, as a script
+/// does that compiles in parallel or names its outputs after their directory.
+fn write_unstable_build_script_workspace(directory: &Path, members: &[&str]) {
+    let quoted = members
+        .iter()
+        .map(|member| format!("{member:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    std::fs::write(
+        directory.join("Cargo.toml"),
+        format!("[workspace]\nresolver = \"2\"\nmembers = [{quoted}]\n"),
+    )
+    .unwrap();
+    for member in members {
+        let package = directory.join(member);
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::write(
+            package.join("Cargo.toml"),
+            format!("[package]\nname = \"{member}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+        std::fs::write(package.join("src/lib.rs"), "").unwrap();
+    }
+    if members.contains(&UNSTABLE_PACKAGE) {
+        std::fs::write(
+            directory.join(UNSTABLE_PACKAGE).join("build.rs"),
+            "use std::{env, fs, path::PathBuf, time::SystemTime};\n\
+             fn main() {\n\
+                 let count = PathBuf::from(\"runs\");\n\
+                 let runs = fs::read_to_string(&count).ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) + 1;\n\
+                 fs::write(count, runs.to_string()).unwrap();\n\
+                 let out = PathBuf::from(env::var_os(\"OUT_DIR\").unwrap());\n\
+                 fs::write(out.join(\"stamp.txt\"), format!(\"{:?}\", SystemTime::now())).unwrap();\n\
+                 println!(\"cargo:rerun-if-changed=build.rs\");\n\
+             }\n",
+        )
+        .unwrap();
+    }
+    generate_lockfile(directory);
+}
+
+/// A build script whose result differs in each run still records its
+/// prediction in a checkout whose `Cargo.lock` the store has no prediction
+/// for. The store keeps the first result of the key and refuses the second
+/// one. Without the prediction, each later checkout with that lock file would
+/// do no lookup and would run the script again.
+#[test]
+fn a_build_script_with_an_unstable_result_restores_under_a_second_lock_file() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let [main, second, third] = ["main", "second", "third"].map(|name| root.path().join(name));
+    let runs = |checkout: &Path| checkout.join(UNSTABLE_PACKAGE).join("runs");
+    let commit = |checkout: &Path, message: &str| {
+        fixture_git(checkout, &["add", "--all"]);
+        fixture_git(checkout, &["commit", "--quiet", "--message", message]);
+    };
+    let worktree = |arguments: &[&str]| {
+        fixture_git(
+            &main,
+            &[&["worktree", "add", "--quiet"], arguments].concat(),
+        );
+    };
+
+    std::fs::create_dir(&main).unwrap();
+    fixture_git(&main, &["init", "--quiet", "--initial-branch", "main"]);
+    std::fs::write(main.join(".gitignore"), "target\nruns\n").unwrap();
+    write_unstable_build_script_workspace(&main, &["app"]);
+    commit(&main, "app");
+
+    // The second checkout is a branch with a lock file of its own. The store
+    // has the predictions of that lock file from before the branch got the
+    // unstable package, and its next lock file inherits them.
+    worktree(&["-b", "branch", second.to_str().unwrap()]);
+    write_unstable_build_script_workspace(&second, &["app", "extra"]);
+    commit(&second, "extra");
+    build(
+        &second,
+        store.path(),
+        &reports.path().join("second-before.json"),
+    );
+
+    write_unstable_build_script_workspace(&main, &["app", UNSTABLE_PACKAGE]);
+    commit(&main, "unstable package");
+    build(&main, store.path(), &reports.path().join("main.json"));
+    assert_eq!(std::fs::read_to_string(runs(&main)).unwrap(), "1");
+
+    write_unstable_build_script_workspace(&second, &["app", "extra", UNSTABLE_PACKAGE]);
+    commit(&second, "unstable package on the branch");
+    let (_, stderr) = build_with(
+        &second,
+        store.path(),
+        &reports.path().join("second.json"),
+        &[],
+    );
+    assert_eq!(std::fs::read_to_string(runs(&second)).unwrap(), "1");
+    assert!(
+        !stderr.contains("not stored"),
+        "the existing result of the key should be kept without a warning: {stderr}"
+    );
+
+    worktree(&["--detach", third.to_str().unwrap(), "branch"]);
+    let (warm, stderr) = build_with(
+        &third,
+        store.path(),
+        &reports.path().join("third.json"),
+        &[],
+    );
+    assert!(
+        !runs(&third).exists(),
+        "the third checkout ran its build script instead of restoring it: {warm}\n{stderr}"
+    );
+    assert!(count(&warm, "hits") >= 1, "build script should hit: {warm}");
+}
+
 /// An OUT_DIR that is wide and deep, with repeated and empty files, restores
 /// exactly, including a directory with more files than one blob lookup asks
 /// about.
