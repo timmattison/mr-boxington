@@ -922,7 +922,13 @@ pub(super) fn collect_native_directory(
                 if !resolved.starts_with(&canonical_root) || !resolved.is_file() {
                     return Err(BypassReason::UnsupportedSearchPath("native".into()));
                 }
-                record_symlink_chain(&path, &directory, &canonical_root, &mut walk)?;
+                record_symlink_chain(
+                    directory.clone(),
+                    Path::new(&entry.file_name()),
+                    &directory,
+                    &canonical_root,
+                    &mut walk,
+                )?;
                 Some(resolved)
             } else {
                 None
@@ -932,8 +938,25 @@ pub(super) fn collect_native_directory(
                 message: error.to_string(),
             })?;
             let len = metadata.len();
-            if is_untrackable_native_library(&path, resolved_path.as_deref(), len)? {
-                return Err(BypassReason::UnsupportedSearchPath("native".into()));
+            match native_library_references(&path, resolved_path.as_deref(), len)? {
+                NativeReferences::None => {}
+                NativeReferences::Untrackable => {
+                    return Err(BypassReason::UnsupportedSearchPath("native".into()));
+                }
+                NativeReferences::Paths(references) => {
+                    for reference in references {
+                        if !names_a_scanned_library(&reference, &canonical_root)? {
+                            return Err(BypassReason::UnsupportedSearchPath("native".into()));
+                        }
+                        record_symlink_chain(
+                            PathBuf::new(),
+                            &reference,
+                            &directory,
+                            &canonical_root,
+                            &mut walk,
+                        )?;
+                    }
+                }
             }
             let key = native_file_key(&metadata, || {
                 resolved_path.unwrap_or_else(|| canonical_root.join(entry.file_name()))
@@ -1057,18 +1080,31 @@ fn contains_linker_keyword(text: &str, keyword: &str) -> bool {
     false
 }
 
-/// Refuse top-level files that pull in untracked files from subdirectories or
-/// outside the searched directory:
-/// - Thin archives (`!<thin>\n`), which reference external `.o` files.
-/// - GNU ld linker scripts (`.so` / `.a` text files) that use `SEARCH_DIR`,
-///   `INCLUDE`, or `INPUT`/`GROUP` with a path separator (`/` or `\`).
-///   Same-directory linker scripts like pixi/conda `INPUT(libncursesw.so.6)`
-///   remain cacheable because all referenced siblings live in the same `-L` dir.
-fn is_untrackable_native_library(
+/// What a file in a native search directory makes a linker read besides itself.
+enum NativeReferences {
+    /// Nothing, or only names the linker looks up in the search directories.
+    None,
+    /// These absolute paths, which a linker script names in `INPUT` or `GROUP`.
+    Paths(Vec<PathBuf>),
+    /// Files this scan cannot name.
+    Untrackable,
+}
+
+/// Find the files a top-level library pulls in from beyond the names in the
+/// searched directory:
+/// - Thin archives (`!<thin>\n`) reference external `.o` files, and are
+///   untrackable.
+/// - GNU ld linker scripts (`.so` / `.a` text files) that use `SEARCH_DIR` or
+///   `INCLUDE`, or that name a relative or quoted path, are untrackable too.
+/// - Linker scripts that name absolute paths in `INPUT`/`GROUP` have those
+///   paths returned. glibc installs `libc.so` and `libm.so` that way.
+/// - Same-directory linker scripts like pixi/conda `INPUT(libncursesw.so.6)`
+///   reference nothing more, because the siblings live in the same `-L` dir.
+fn native_library_references(
     path: &Path,
     resolved_path: Option<&Path>,
     len: u64,
-) -> Result<bool, BypassReason> {
+) -> Result<NativeReferences, BypassReason> {
     use std::io::Read;
 
     let check_archive = len >= THIN_ARCHIVE_MAGIC.len() as u64
@@ -1077,7 +1113,7 @@ fn is_untrackable_native_library(
         && (has_linker_script_extension(path)
             || resolved_path.is_some_and(has_linker_script_extension));
     if !check_archive && !check_script {
-        return Ok(false);
+        return Ok(NativeReferences::None);
     }
 
     let mut file = std::fs::File::open(path).map_err(|error| BypassReason::InputRead {
@@ -1100,15 +1136,15 @@ fn is_untrackable_native_library(
     }
     let prefix = &header[..read_len];
     if check_archive && prefix == THIN_ARCHIVE_MAGIC {
-        return Ok(true);
+        return Ok(NativeReferences::Untrackable);
     }
     if !check_script || prefix.is_empty() || has_binary_object_magic(prefix) {
-        return Ok(false);
+        return Ok(NativeReferences::None);
     }
     // Fail closed on oversized non-binary `.so`/`.a` files so a large linker
     // script cannot hide directives past the read cap.
     if len > MAX_LINKER_SCRIPT_BYTES {
-        return Ok(true);
+        return Ok(NativeReferences::Untrackable);
     }
 
     let mut bytes = Vec::with_capacity(len as usize);
@@ -1121,34 +1157,100 @@ fn is_untrackable_native_library(
         })?;
     // Fail closed on non-UTF-8 non-binary `.so`/`.a` files.
     let Ok(text) = std::str::from_utf8(&bytes) else {
-        return Ok(true);
+        return Ok(NativeReferences::Untrackable);
     };
     let uncommented = strip_linker_script_comments(text);
     if contains_linker_keyword(&uncommented, "SEARCH_DIR")
         || contains_linker_keyword(&uncommented, "INCLUDE")
     {
-        return Ok(true);
+        return Ok(NativeReferences::Untrackable);
     }
     if (contains_linker_keyword(&uncommented, "INPUT")
         || contains_linker_keyword(&uncommented, "GROUP"))
         && uncommented.contains(['/', '\\'])
     {
-        return Ok(true);
+        return Ok(linker_script_paths(&uncommented));
     }
-    Ok(false)
+    Ok(NativeReferences::None)
 }
 
-/// Record every symlink and intermediate directory inside `canonical_root`
-/// traversed when resolving a native file symlink, so retargeting or replacing
-/// an intermediate component during compilation is caught by
-/// [`NativeWalk::verify_not_modified_since`] without watching unrelated parent
-/// directories outside `canonical_root` (e.g. `/tmp` for absolute symlinks).
+/// Every word of a linker script that holds a path separator, provided each is
+/// a plain absolute path.
 ///
-/// Intermediate symlinks that are strict ancestor prefixes of `canonical_root`
-/// (such as macOS `/tmp -> /private/tmp` or a symlinked workspace parent) or
-/// the searched `directory` root itself are traversed without refusing caching;
-/// any other intermediate symlink living outside `canonical_root` is refused.
+/// The words are not matched to the command they belong to: one that is not a
+/// file name leaves the script untrackable, which is the safe side. So does a
+/// quoted name, which can hold the characters that separate words here.
+fn linker_script_paths(uncommented: &str) -> NativeReferences {
+    if uncommented.contains('"') {
+        return NativeReferences::Untrackable;
+    }
+    let mut paths = Vec::new();
+    for word in uncommented
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
+        .filter(|word| word.contains(['/', '\\']))
+    {
+        let path = Path::new(word);
+        if !path.is_absolute() {
+            return NativeReferences::Untrackable;
+        }
+        paths.push(path.to_path_buf());
+    }
+    NativeReferences::Paths(paths)
+}
+
+/// Whether `reference`, an absolute path in a linker script, is the library the
+/// scanned directory holds under the same file name.
+///
+/// The scan hashes that entry under its name, and hashes the script, so the two
+/// already pin what the linker reads. A reference that leads anywhere else is
+/// not pinned, even to another entry of the directory: retargeting a link on
+/// the way would change the result of the link and leave the key alone.
+///
+/// The library has to be an object or an archive. A text file could be another
+/// script with references of its own.
+fn names_a_scanned_library(reference: &Path, canonical_root: &Path) -> Result<bool, BypassReason> {
+    use std::io::Read;
+
+    let Some(name) = reference.file_name() else {
+        return Ok(false);
+    };
+    let entry = canonical_root.join(name);
+    if is_linker_irrelevant_file(&entry) {
+        return Ok(false);
+    }
+    let (Ok(referenced), Ok(scanned)) = (reference.canonicalize(), entry.canonicalize()) else {
+        return Ok(false);
+    };
+    if referenced != scanned || !scanned.is_file() {
+        return Ok(false);
+    }
+    let unreadable = |error: std::io::Error| BypassReason::InputRead {
+        path: scanned.clone(),
+        message: error.to_string(),
+    };
+    let mut header = Vec::with_capacity(ARCHIVE_MAGIC.len());
+    std::fs::File::open(&scanned)
+        .map_err(unreadable)?
+        .take(ARCHIVE_MAGIC.len() as u64)
+        .read_to_end(&mut header)
+        .map_err(unreadable)?;
+    Ok(has_binary_object_magic(&header))
+}
+
+/// Record what resolving `path` from `start` traverses, so retargeting or
+/// replacing a component during compilation is caught by
+/// [`NativeWalk::verify_not_modified_since`]: every symlink and intermediate
+/// directory inside `canonical_root`, and the directory that holds each symlink
+/// outside it. `/etc/alternatives/libblas.so.3` and `/lib64` are such links, and
+/// lead back into a system library directory.
+///
+/// Other directories outside `canonical_root` are not watched (e.g. `/tmp` for
+/// absolute symlinks). Neither are symlinks that are strict ancestor prefixes
+/// of `canonical_root` (such as macOS `/tmp -> /private/tmp` or a symlinked
+/// workspace parent) or the searched `directory` root itself: those name the
+/// whole tree, not a file in it.
 fn record_symlink_chain(
+    start: PathBuf,
     path: &Path,
     directory: &Path,
     canonical_root: &Path,
@@ -1189,11 +1291,8 @@ fn record_symlink_chain(
         Ok(canonical.starts_with(canonical_root))
     };
 
-    let Some(file_name) = path.file_name() else {
-        return Ok(());
-    };
-    let mut cursor = path.parent().unwrap_or(Path::new("")).to_path_buf();
-    let mut pending = VecDeque::from([OwnedComponent::Normal(file_name.to_os_string())]);
+    let mut cursor = start;
+    let mut pending = VecDeque::from(owned_components(path));
     let mut expansions = 0_usize;
     while let Some(component) = pending.pop_front() {
         match component {
@@ -1234,7 +1333,9 @@ fn record_symlink_chain(
                             || (canonical_root != target_canonical
                                 && canonical_root.starts_with(&target_canonical));
                         if !is_root_ancestor {
-                            return Err(BypassReason::UnsupportedSearchPath("native".into()));
+                            // Replacing a link changes the directory that holds
+                            // it, also when renames put the old link back.
+                            walk.directories.extend(parent.map(Path::to_path_buf));
                         }
                     }
                     let target =
@@ -3084,33 +3185,236 @@ mod tests {
         discovered.verify_not_modified_since(started_at).unwrap();
     }
 
+    /// Discover the inputs of a library that searches `native`, under `root`.
+    ///
+    /// The source is written once, so that a second discovery does not itself
+    /// change an input.
+    #[cfg(unix)]
+    fn discover_native(root: &Path, native: &Path) -> Result<DiscoveredInputs, BypassReason> {
+        let source = root.join("lib.rs");
+        if !source.exists() {
+            std::fs::write(&source, "pub fn value() {}\n").unwrap();
+        }
+        library_with_native_search(&source, native).discover_inputs_with_mappings(
+            &RustcDepInfo {
+                files: vec![source],
+                environment: BTreeMap::new(),
+            },
+            root,
+            &[PathMapping::new(root, "workspace")],
+            &mbx_cache_core::NoFileDigestCache,
+        )
+    }
+
+    /// A time that is after every write so far and before every later one.
+    #[cfg(unix)]
+    fn moment_between_writes() -> SystemTime {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let moment = SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        moment
+    }
+
+    /// `update-alternatives` places `libblas.so.3 -> /etc/alternatives/... ->
+    /// <libdir>/blas/libblas.so.3` in the system library directory.
     #[cfg(unix)]
     #[test]
-    fn native_file_symlink_hopping_through_external_symlink_is_refused() {
+    fn native_file_symlink_through_external_symlink_is_tracked() {
         use std::os::unix::fs::symlink;
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
-        let native = root.join("native");
-        let v1 = native.join("versions/v1");
-        std::fs::create_dir_all(&v1).unwrap();
-        std::fs::write(v1.join("libfoo.a"), b"!<arch>\n").unwrap();
-        // External symlink outside `native/` that points back into `native/`.
-        let external_link = root.join("current");
-        symlink(&v1, &external_link).unwrap();
-        symlink(external_link.join("libfoo.a"), native.join("libfoo.a")).unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let native = root.join("lib");
+        let alternatives = root.join("etc/alternatives");
+        std::fs::create_dir_all(&alternatives).unwrap();
+        for (provider, bytes) in [("blas", b"reference"), ("openblas", b"optimized")] {
+            std::fs::create_dir_all(native.join(provider)).unwrap();
+            std::fs::write(native.join(provider).join("libblas.so.3"), bytes).unwrap();
+        }
+        let selected = alternatives.join("libblas.so.3");
+        symlink(native.join("blas/libblas.so.3"), &selected).unwrap();
+        let entry = native.join("libblas.so.3");
+        symlink(&selected, &entry).unwrap();
+        let digest = |discovered: &DiscoveredInputs| {
+            discovered
+                .inputs
+                .iter()
+                .find(|input| input.path == entry)
+                .map(|input| input.digest.clone())
+        };
 
-        let roots = native_input_roots(root, &[]);
+        let before = discover_native(&root, &native).unwrap();
+        assert_eq!(digest(&before), Some(CacheDigest::blake3(b"reference")));
+        let started_at = moment_between_writes();
+        before.verify_not_modified_since(started_at).unwrap();
+
+        // Selecting the other provider changes nothing inside the searched
+        // directory, so only watching the external link can notice it.
+        std::fs::remove_file(&selected).unwrap();
+        symlink(native.join("openblas/libblas.so.3"), &selected).unwrap();
+        let after = discover_native(&root, &native).unwrap();
+        assert_eq!(digest(&after), Some(CacheDigest::blake3(b"optimized")));
         assert_eq!(
-            collect_native_directory(
-                &native,
-                &roots,
-                &mut BTreeSet::new(),
-                &mut 0,
-                &mut BTreeSet::new(),
-                &mut BTreeMap::new(),
-            ),
-            Err(BypassReason::UnsupportedSearchPath("native".into())),
+            after.verify_not_modified_since(started_at),
+            Err(BypassReason::InputModifiedDuringCompilation(alternatives)),
         );
+    }
+
+    /// An external link can be switched and switched back by renames, which
+    /// leave the link's own modification time alone.
+    #[cfg(unix)]
+    #[test]
+    fn native_external_symlink_renamed_back_during_compilation_is_caught() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let native = root.join("lib");
+        let alternatives = root.join("etc/alternatives");
+        std::fs::create_dir_all(&alternatives).unwrap();
+        std::fs::create_dir_all(native.join("blas")).unwrap();
+        std::fs::write(native.join("blas/libblas.so.3"), b"reference").unwrap();
+        let selected = alternatives.join("libblas.so.3");
+        symlink(native.join("blas/libblas.so.3"), &selected).unwrap();
+        symlink(&selected, native.join("libblas.so.3")).unwrap();
+
+        discover_native(&root, &native).unwrap();
+        let started_at = moment_between_writes();
+        let parked = alternatives.join("parked");
+        std::fs::rename(&selected, &parked).unwrap();
+        std::fs::rename(&parked, &selected).unwrap();
+        assert_eq!(
+            discover_native(&root, &native)
+                .unwrap()
+                .verify_not_modified_since(started_at),
+            Err(BypassReason::InputModifiedDuringCompilation(alternatives)),
+        );
+    }
+
+    /// Lay out a merged-`/usr` glibc the way Debian and Ubuntu do, and return
+    /// its library directory. `libc.so` there is a linker script that names
+    /// its siblings by absolute path, and names the loader through `/lib64`.
+    #[cfg(unix)]
+    fn debian_glibc(root: &Path) -> PathBuf {
+        use std::os::unix::fs::symlink;
+        let native = root.join("usr/lib/x86_64-linux-gnu");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::create_dir_all(root.join("usr/lib64")).unwrap();
+        symlink("usr/lib64", root.join("lib64")).unwrap();
+        symlink("usr/lib", root.join("lib")).unwrap();
+        // glibc before 2.34 installs `libc.so.6` as a link to a versioned file.
+        std::fs::write(native.join("libc-2.31.so"), b"\x7fELF libc").unwrap();
+        symlink("libc-2.31.so", native.join("libc.so.6")).unwrap();
+        std::fs::write(native.join("libc_nonshared.a"), b"!<arch>\n").unwrap();
+        std::fs::write(native.join("ld-linux-x86-64.so.2"), b"\x7fELF loader").unwrap();
+        symlink(
+            "../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+            root.join("usr/lib64/ld-linux-x86-64.so.2"),
+        )
+        .unwrap();
+        let root = root.display();
+        std::fs::write(
+            native.join("libc.so"),
+            format!(
+                "/* GNU ld script\n   Use the shared library, but some functions are only in\n   \
+                 the static library, so try that secondarily.  */\n\
+                 OUTPUT_FORMAT(elf64-x86-64)\n\
+                 GROUP ( {root}/lib/x86_64-linux-gnu/libc.so.6 \
+                 {root}/usr/lib/x86_64-linux-gnu/libc_nonshared.a  \
+                 AS_NEEDED ( {root}/lib64/ld-linux-x86-64.so.2 ) )\n"
+            ),
+        )
+        .unwrap();
+        native
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_linker_script_naming_its_siblings_by_absolute_path_is_tracked() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let native = debian_glibc(&root);
+
+        let discovered = discover_native(&root, &native).unwrap();
+        let tracked = discovered
+            .inputs
+            .iter()
+            .filter(|input| input.path.starts_with(&native))
+            .count();
+        assert_eq!(tracked, 5, "every sibling is hashed: {discovered:?}");
+        let started_at = moment_between_writes();
+        discovered.verify_not_modified_since(started_at).unwrap();
+
+        // `/lib64/ld-linux-x86-64.so.2` is outside the searched directory, so
+        // replacing it there has to be noticed although it resolves back in.
+        let loader = root.join("usr/lib64/ld-linux-x86-64.so.2");
+        std::fs::remove_file(&loader).unwrap();
+        symlink(native.join("ld-linux-x86-64.so.2"), &loader).unwrap();
+        assert_eq!(
+            discover_native(&root, &native)
+                .unwrap()
+                .verify_not_modified_since(started_at),
+            Err(BypassReason::InputModifiedDuringCompilation(
+                root.join("usr/lib64")
+            )),
+        );
+    }
+
+    /// The key holds the script and the entries of the searched directory by
+    /// name. A reference is only covered when those two determine its bytes.
+    #[cfg(unix)]
+    #[test]
+    fn native_linker_script_references_the_scan_does_not_pin_are_refused() {
+        use std::os::unix::fs::symlink;
+        let refused = Err(BypassReason::UnsupportedSearchPath("native".into()));
+        for case in [
+            "loader_leads_to_another_entry",
+            "loader_leads_outside",
+            "loader_is_missing",
+            "sibling_is_text",
+            "sibling_is_skipped_by_the_scan",
+            "quoted_path",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap();
+            let native = debian_glibc(&root);
+            let loader = root.join("usr/lib64/ld-linux-x86-64.so.2");
+            let script = native.join("libc.so");
+            let refer_to = |reference: String| {
+                std::fs::write(&script, format!("GROUP ( {reference} )\n")).unwrap();
+            };
+            match case {
+                // Retargeting this link would change the program that is
+                // linked, and nothing the key holds would show it.
+                "loader_leads_to_another_entry" => {
+                    std::fs::remove_file(&loader).unwrap();
+                    symlink(native.join("libc.so.6"), &loader).unwrap();
+                }
+                "loader_leads_outside" => {
+                    std::fs::remove_file(&loader).unwrap();
+                    std::fs::write(&loader, b"\x7fELF other").unwrap();
+                }
+                "loader_is_missing" => std::fs::remove_file(&loader).unwrap(),
+                // Another script, which could name files of its own.
+                "sibling_is_text" => {
+                    std::fs::write(native.join("more.ld"), "INPUT(/elsewhere/libx.a)").unwrap();
+                    refer_to(native.join("more.ld").display().to_string());
+                }
+                "sibling_is_skipped_by_the_scan" => {
+                    std::fs::write(native.join("foo.pc"), b"\x7fELF").unwrap();
+                    refer_to(native.join("foo.pc").display().to_string());
+                }
+                // One file name with spaces, not three words.
+                "quoted_path" => {
+                    refer_to(format!("\"a {} b\"", native.join("libc.so.6").display()));
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                discover_native(&root, &native).map(|_| ()),
+                refused,
+                "{case}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -3216,6 +3520,23 @@ mod tests {
                 ),
                 Err(BypassReason::UnsupportedSearchPath("native".into())),
                 "{name}"
+            );
+        }
+    }
+
+    /// A linker looks a relative path up in its search directories, not in the
+    /// working directory of this process, so it is never resolved here.
+    #[test]
+    fn linker_script_paths_are_only_taken_when_absolute() {
+        for script in [
+            "INPUT(sub/libfoo.so.1)",
+            "INPUT(./libfoo.so.1)",
+            "INPUT(-l:sub/libfoo.so.1)",
+            "INPUT(=/usr/lib/libfoo.so.1)",
+        ] {
+            assert!(
+                matches!(linker_script_paths(script), NativeReferences::Untrackable),
+                "{script}"
             );
         }
     }
