@@ -7968,6 +7968,11 @@ fn mapping_the_workspace_root_keeps_the_dependents_of_an_out_dir_reader_sharing(
 /// the names of a crate's source files into the crate hash, so without the
 /// `OUT_DIR` remapping the macro differs in every checkout and every crate that
 /// uses it misses.
+///
+/// Not on MSVC: `link.exe` stamps each DLL it writes, so two links of the same
+/// macro differ whatever the paths are. With link caching off, nothing else
+/// gives both checkouts the same DLL, and the crates that use it miss.
+#[cfg(not(all(windows, target_env = "msvc")))]
 #[test]
 fn a_proc_macro_reading_out_dir_keeps_its_dependents_sharing_without_link_caching() {
     let store = tempfile::tempdir().unwrap();
@@ -8005,6 +8010,7 @@ fn a_proc_macro_reading_out_dir_keeps_its_dependents_sharing_without_link_cachin
 
 /// A proc macro whose build script generates a source file that the macro
 /// includes from `OUT_DIR`, the shape of `rustversion`.
+#[cfg(not(all(windows, target_env = "msvc")))]
 fn write_out_dir_reading_proc_macro(directory: &Path) {
     std::fs::create_dir_all(directory.join("src")).unwrap();
     std::fs::write(
@@ -8036,6 +8042,7 @@ fn write_out_dir_reading_proc_macro(directory: &Path) {
 }
 
 /// A crate that calls the macro of [`write_out_dir_reading_proc_macro`].
+#[cfg(not(all(windows, target_env = "msvc")))]
 fn write_proc_macro_consumer(directory: &Path, macros: &Path) {
     std::fs::create_dir_all(directory.join("src")).unwrap();
     std::fs::write(
