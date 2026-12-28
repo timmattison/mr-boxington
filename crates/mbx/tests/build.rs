@@ -3479,6 +3479,94 @@ fn native_directory_ignores_subdirectories_and_rehashes_versioned_symlinks() {
     }
 }
 
+/// Debian and Ubuntu put two kinds of entry in the directory `pkg-config` names
+/// that lead out of it and back in: `libc.so`, a linker script with absolute
+/// paths, one of them through `/lib64`, and `update-alternatives` links.
+#[cfg(unix)]
+#[test]
+fn a_system_library_directory_is_cached_and_its_libraries_are_tracked() {
+    use std::os::unix::fs::symlink;
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let system = tempfile::tempdir().unwrap();
+    let system = system.path().canonicalize().unwrap();
+    let native = system.join("usr/lib/x86_64-linux-gnu");
+    let alternatives = system.join("etc/alternatives");
+    let target = project.path().join("target");
+    write_project(project.path());
+    for directory in ["blas", "openblas"] {
+        std::fs::create_dir_all(native.join(directory)).unwrap();
+        std::fs::write(native.join(directory).join("libblas.so.3"), directory).unwrap();
+    }
+    std::fs::create_dir_all(&alternatives).unwrap();
+    let selected = alternatives.join("libblas.so.3");
+    symlink(native.join("blas/libblas.so.3"), &selected).unwrap();
+    symlink(&selected, native.join("libblas.so.3")).unwrap();
+    std::fs::create_dir_all(system.join("usr/lib64")).unwrap();
+    symlink("usr/lib64", system.join("lib64")).unwrap();
+    symlink(
+        "../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+        system.join("usr/lib64/ld-linux-x86-64.so.2"),
+    )
+    .unwrap();
+    std::fs::write(native.join("ld-linux-x86-64.so.2"), b"\x7fELF loader").unwrap();
+    std::fs::write(native.join("libc.so.6"), b"\x7fELF libc").unwrap();
+    std::fs::write(
+        native.join("libc.so"),
+        format!(
+            "/* GNU ld script */\nGROUP ( {}/libc.so.6 AS_NEEDED ( {}/lib64/ld-linux-x86-64.so.2 ) )\n",
+            native.display(),
+            system.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("build.rs"),
+        format!(
+            "fn main() {{ println!(\"cargo:rerun-if-changed=build.rs\"); println!(\"cargo:rustc-link-search=native={}\"); }}\n",
+            native.display()
+        ),
+    )
+    .unwrap();
+    let check = |label: &str| {
+        cargo_with(
+            project.path(),
+            store.path(),
+            &reports.path().join(format!("{label}.json")),
+            &["check", "--offline", "--locked"],
+            &[
+                ("CARGO_TARGET_DIR", target.to_str().unwrap()),
+                ("CI", "true"),
+            ],
+        )
+        .0
+    };
+    check("cold");
+    for change in ["warm", "libc", "loader", "alternative"] {
+        std::fs::remove_dir_all(&target).unwrap();
+        match change {
+            "libc" => std::fs::write(native.join("libc.so.6"), b"\x7fELF newer").unwrap(),
+            "loader" => {
+                std::fs::write(native.join("ld-linux-x86-64.so.2"), b"\x7fELF newer").unwrap();
+            }
+            "alternative" => {
+                std::fs::remove_file(&selected).unwrap();
+                symlink(native.join("openblas/libblas.so.3"), &selected).unwrap();
+            }
+            _ => {}
+        }
+        let stats = check(change);
+        assert_eq!(stats["unconsulted"].as_u64(), Some(0), "{change}: {stats}");
+        if change == "warm" {
+            assert!(stats["hits"].as_u64().unwrap() > 0, "{change}: {stats}");
+            assert_eq!(stats["misses"].as_u64(), Some(0), "{change}: {stats}");
+        } else {
+            assert!(stats["misses"].as_u64().unwrap() > 0, "{change}: {stats}");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_crate_with_an_unshareable_native_search_path_is_incremental_on_its_first_edit() {
@@ -5371,6 +5459,126 @@ fn a_build_script_result_does_not_move_to_another_place_in_a_repository() {
             "{name} names another repository's file"
         );
     }
+}
+
+/// The package whose build script gives a different result in each run.
+const UNSTABLE_PACKAGE: &str = "stamp";
+
+/// Write a workspace of empty library packages named `members`. When
+/// `UNSTABLE_PACKAGE` is a member, it gets a build script that counts its runs
+/// in `stamp/runs` and writes the time of the run into `OUT_DIR`, as a script
+/// does that compiles in parallel or names its outputs after their directory.
+fn write_unstable_build_script_workspace(directory: &Path, members: &[&str]) {
+    let quoted = members
+        .iter()
+        .map(|member| format!("{member:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    std::fs::write(
+        directory.join("Cargo.toml"),
+        format!("[workspace]\nresolver = \"2\"\nmembers = [{quoted}]\n"),
+    )
+    .unwrap();
+    for member in members {
+        let package = directory.join(member);
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::write(
+            package.join("Cargo.toml"),
+            format!("[package]\nname = \"{member}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+        std::fs::write(package.join("src/lib.rs"), "").unwrap();
+    }
+    if members.contains(&UNSTABLE_PACKAGE) {
+        std::fs::write(
+            directory.join(UNSTABLE_PACKAGE).join("build.rs"),
+            "use std::{env, fs, path::PathBuf, time::SystemTime};\n\
+             fn main() {\n\
+                 let count = PathBuf::from(\"runs\");\n\
+                 let runs = fs::read_to_string(&count).ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) + 1;\n\
+                 fs::write(count, runs.to_string()).unwrap();\n\
+                 let out = PathBuf::from(env::var_os(\"OUT_DIR\").unwrap());\n\
+                 fs::write(out.join(\"stamp.txt\"), format!(\"{:?}\", SystemTime::now())).unwrap();\n\
+                 println!(\"cargo:rerun-if-changed=build.rs\");\n\
+             }\n",
+        )
+        .unwrap();
+    }
+    generate_lockfile(directory);
+}
+
+/// A build script whose result differs in each run still records its
+/// prediction in a checkout whose `Cargo.lock` the store has no prediction
+/// for. The store keeps the first result of the key and refuses the second
+/// one. Without the prediction, each later checkout with that lock file would
+/// do no lookup and would run the script again.
+#[test]
+fn a_build_script_with_an_unstable_result_restores_under_a_second_lock_file() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let [main, second, third] = ["main", "second", "third"].map(|name| root.path().join(name));
+    let runs = |checkout: &Path| checkout.join(UNSTABLE_PACKAGE).join("runs");
+    let commit = |checkout: &Path, message: &str| {
+        fixture_git(checkout, &["add", "--all"]);
+        fixture_git(checkout, &["commit", "--quiet", "--message", message]);
+    };
+    let worktree = |arguments: &[&str]| {
+        fixture_git(
+            &main,
+            &[&["worktree", "add", "--quiet"], arguments].concat(),
+        );
+    };
+
+    std::fs::create_dir(&main).unwrap();
+    fixture_git(&main, &["init", "--quiet", "--initial-branch", "main"]);
+    std::fs::write(main.join(".gitignore"), "target\nruns\n").unwrap();
+    write_unstable_build_script_workspace(&main, &["app"]);
+    commit(&main, "app");
+
+    // The second checkout is a branch with a lock file of its own. The store
+    // has the predictions of that lock file from before the branch got the
+    // unstable package, and its next lock file inherits them.
+    worktree(&["-b", "branch", second.to_str().unwrap()]);
+    write_unstable_build_script_workspace(&second, &["app", "extra"]);
+    commit(&second, "extra");
+    build(
+        &second,
+        store.path(),
+        &reports.path().join("second-before.json"),
+    );
+
+    write_unstable_build_script_workspace(&main, &["app", UNSTABLE_PACKAGE]);
+    commit(&main, "unstable package");
+    build(&main, store.path(), &reports.path().join("main.json"));
+    assert_eq!(std::fs::read_to_string(runs(&main)).unwrap(), "1");
+
+    write_unstable_build_script_workspace(&second, &["app", "extra", UNSTABLE_PACKAGE]);
+    commit(&second, "unstable package on the branch");
+    let (_, stderr) = build_with(
+        &second,
+        store.path(),
+        &reports.path().join("second.json"),
+        &[],
+    );
+    assert_eq!(std::fs::read_to_string(runs(&second)).unwrap(), "1");
+    assert!(
+        !stderr.contains("not stored"),
+        "the existing result of the key should be kept without a warning: {stderr}"
+    );
+
+    worktree(&["--detach", third.to_str().unwrap(), "branch"]);
+    let (warm, stderr) = build_with(
+        &third,
+        store.path(),
+        &reports.path().join("third.json"),
+        &[],
+    );
+    assert!(
+        !runs(&third).exists(),
+        "the third checkout ran its build script instead of restoring it: {warm}\n{stderr}"
+    );
+    assert!(count(&warm, "hits") >= 1, "build script should hit: {warm}");
 }
 
 /// An OUT_DIR that is wide and deep, with repeated and empty files, restores
@@ -7752,6 +7960,98 @@ fn mapping_the_workspace_root_keeps_the_dependents_of_an_out_dir_reader_sharing(
         Some("hit"),
         "the crate that read OUT_DIR recompiled: {outcomes:?}"
     );
+}
+
+/// A proc macro is linked, so `MBX_CACHE_LINKS=0` leaves it out of the cache and
+/// each checkout compiles its own. `rustversion` is such a crate: its build
+/// script writes a file into `OUT_DIR` and the macro includes it. rustc hashes
+/// the names of a crate's source files into the crate hash, so without the
+/// `OUT_DIR` remapping the macro differs in every checkout and every crate that
+/// uses it misses.
+#[test]
+fn a_proc_macro_reading_out_dir_keeps_its_dependents_sharing_without_link_caching() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    // One copy of the macro for both checkouts, as a registry crate has.
+    let shared = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    write_out_dir_reading_proc_macro(&shared.path().join("macros"));
+    for checkout in [first.path(), second.path()] {
+        write_proc_macro_consumer(checkout, &shared.path().join("macros"));
+    }
+
+    let settings = [("MBX_CACHE_LINKS", "0")];
+    build_with(
+        first.path(),
+        store.path(),
+        &reports.path().join("first.json"),
+        &settings,
+    );
+    build_with(
+        second.path(),
+        store.path(),
+        &reports.path().join("second.json"),
+        &settings,
+    );
+
+    let outcomes = second_build_outcomes(store.path());
+    assert_eq!(
+        outcomes.get("consumer").map(String::as_str),
+        Some("hit"),
+        "the crate that uses the proc macro recompiled: {outcomes:?}"
+    );
+}
+
+/// A proc macro whose build script generates a source file that the macro
+/// includes from `OUT_DIR`, the shape of `rustversion`.
+fn write_out_dir_reading_proc_macro(directory: &Path) {
+    std::fs::create_dir_all(directory.join("src")).unwrap();
+    std::fs::write(
+        directory.join("Cargo.toml"),
+        "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("build.rs"),
+        "use std::{env, fs, path::PathBuf};\n\
+         fn main() {\n\
+             let out = PathBuf::from(env::var(\"OUT_DIR\").unwrap());\n\
+             fs::write(out.join(\"generated.rs\"), \"const VALUE: u32 = 7;\\n\").unwrap();\n\
+             println!(\"cargo:rerun-if-changed=build.rs\");\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("src/lib.rs"),
+        "extern crate proc_macro;\n\
+         use proc_macro::TokenStream;\n\
+         include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n\
+         #[proc_macro]\n\
+         pub fn seven(_input: TokenStream) -> TokenStream {\n\
+             VALUE.to_string().parse().unwrap()\n\
+         }\n",
+    )
+    .unwrap();
+}
+
+/// A crate that calls the macro of [`write_out_dir_reading_proc_macro`].
+fn write_proc_macro_consumer(directory: &Path, macros: &Path) {
+    std::fs::create_dir_all(directory.join("src")).unwrap();
+    std::fs::write(
+        directory.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmacros = {{ path = {:?} }}\n",
+            macros.display().to_string()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("src/lib.rs"),
+        "pub fn value() -> u32 {\n    macros::seven!()\n}\n",
+    )
+    .unwrap();
+    generate_lockfile(directory);
 }
 
 /// What the second checkout's build recorded for each crate it compiled.
