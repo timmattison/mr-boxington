@@ -1539,6 +1539,22 @@ mod tests {
         }
     }
 
+    /// A reader must not look for a setting that does not exist, so the advice
+    /// names each crate type that is not cached, and where a `cdylib` is.
+    #[test]
+    fn the_advice_for_a_crate_type_names_the_types_that_stay_uncached() {
+        let advice = guidance("unsupported-crate-type");
+        for limit in [
+            "`staticlib`",
+            "`dylib`",
+            "`cdylib`",
+            "several crate types",
+            "only on Linux",
+        ] {
+            assert!(advice.contains(limit), "{limit}: {advice}");
+        }
+    }
+
     /// The setting is the whole answer, so a replay has nothing to add to it.
     #[test]
     fn an_executable_kept_out_of_the_store_needs_the_setting_and_no_replay() {
