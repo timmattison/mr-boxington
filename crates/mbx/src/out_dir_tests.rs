@@ -1416,11 +1416,77 @@ fn a_tree_is_named_by_its_content_wherever_it_is() {
     assert!(content_digest(&absent).is_err());
 }
 
+/// A tree with a link, and the file outside it that a link can reach.
+#[cfg(unix)]
+fn linked_tree() -> (tempfile::TempDir, PathBuf) {
+    let directory = tempfile::tempdir().unwrap();
+    write_tree(
+        directory.path(),
+        &[
+            ("out/blob", b"a"),
+            ("out/first/generated.rs", b"1"),
+            ("out/second/generated.rs", b"2"),
+            ("outside/blob", b"a"),
+            ("outside/other", b"c"),
+        ],
+    );
+    let tree = directory.path().join("out");
+    (directory, tree)
+}
+
+#[cfg(unix)]
+fn relink(target: impl AsRef<Path>, link: &Path) {
+    let _ = std::fs::remove_file(link);
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
-fn a_tree_with_a_symlink_has_no_content_digest() {
-    let tree = tempfile::tempdir().unwrap();
-    write_tree(tree.path(), &[("blob", b"a")]);
-    std::os::unix::fs::symlink("blob", tree.path().join("link")).unwrap();
-    assert_eq!(content_digest(tree.path()).unwrap(), None);
+fn a_link_to_a_file_is_named_by_what_it_reads() {
+    for target in ["out/blob", "outside/blob"] {
+        let (directory, tree) = linked_tree();
+        let target = directory.path().join(target);
+        let link = tree.join("link");
+        relink(&target, &link);
+        let digest = || content_digest(&tree).unwrap().unwrap();
+        let first = digest();
+
+        let (elsewhere, other_tree) = linked_tree();
+        let other_target = elsewhere
+            .path()
+            .join(target.strip_prefix(directory.path()).unwrap());
+        relink(other_target, &other_tree.join("link"));
+        assert_eq!(content_digest(&other_tree).unwrap(), Some(first.clone()));
+
+        std::fs::write(&target, b"b").unwrap();
+        let rewritten = digest();
+        assert_ne!(first, rewritten);
+
+        relink(directory.path().join("outside/other"), &link);
+        assert_ne!(rewritten, digest());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_directory_of_the_tree_is_named_by_that_directory() {
+    let (_directory, tree) = linked_tree();
+    let link = tree.join("link");
+    relink("first", &link);
+    let first = content_digest(&tree).unwrap().unwrap();
+    relink("second", &link);
+    assert_ne!(first, content_digest(&tree).unwrap().unwrap());
+    // A second link on the way to the directory changes nothing about that.
+    relink("link", &tree.join("again"));
+    assert!(content_digest(&tree).unwrap().is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tree_with_a_link_that_leads_nowhere_in_bounds_has_no_content_digest() {
+    for target in ["../outside", "absent", "link"] {
+        let (_directory, tree) = linked_tree();
+        relink(target, &tree.join("link"));
+        assert_eq!(content_digest(&tree).unwrap(), None, "{target}");
+    }
 }

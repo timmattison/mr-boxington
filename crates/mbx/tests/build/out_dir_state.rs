@@ -8,24 +8,25 @@ use super::*;
 /// A program whose build script copies `version.txt` to `version.res`, which
 /// no source reads, and generates a module with a warning in it.
 fn write_versioned_program(directory: &Path) {
+    write_versioned_program_with(directory, "");
+}
+
+/// [`write_versioned_program`], with more for its build script to do.
+fn write_versioned_program_with(directory: &Path, more: &str) {
     std::fs::create_dir_all(directory.join("src")).unwrap();
     std::fs::write(
         directory.join("Cargo.toml"),
         "[package]\nname = \"versioned\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .unwrap();
-    std::fs::write(
-        directory.join("build.rs"),
-        r#"use std::{env, fs, path::PathBuf};
+    let script = r#"use std::{env, fs, path::PathBuf};
 fn main() {
     println!("cargo:rerun-if-changed=version.txt");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     fs::write(out.join("generated.rs"), "pub const BASE: u32 = 7;\nfn unused_generated() {}\n").unwrap();
     fs::copy("version.txt", out.join("version.res")).unwrap();
-}
-"#,
-    )
-    .unwrap();
+"#;
+    std::fs::write(directory.join("build.rs"), [script, more, "}\n"].concat()).unwrap();
     std::fs::write(directory.join("version.txt"), "1").unwrap();
     std::fs::write(
         directory.join("src/unedited.rs"),
@@ -100,10 +101,31 @@ fn a_program_keeps_its_state_when_its_build_script_writes_something_else() {
 /// is good for one content only.
 #[test]
 fn a_program_kept_out_of_the_store_has_state_for_one_generated_tree() {
-    let store = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
+    write_versioned_program(project.path());
+    assert_state_for_one_generated_tree(project.path());
+}
+
+/// A link in `OUT_DIR`, as to a versioned library, is part of that content.
+#[cfg(unix)]
+#[test]
+fn a_program_with_a_link_in_out_dir_has_state_for_one_generated_tree() {
+    let project = tempfile::tempdir().unwrap();
+    write_versioned_program_with(
+        project.path(),
+        r#"    let link = out.join("version.link");
+    let _ = fs::remove_file(&link);
+    std::os::unix::fs::symlink("version.res", link).unwrap();
+"#,
+    );
+    assert_state_for_one_generated_tree(project.path());
+}
+
+/// Build a versioned program that is kept out of the store, through edits of
+/// its source and one change of what its build script writes.
+fn assert_state_for_one_generated_tree(project: &Path) {
+    let store = tempfile::tempdir().unwrap();
     let reports = tempfile::tempdir().unwrap();
-    let project = project.path();
     let build = |name: &str| {
         let report = reports.path().join(format!("{name}.json"));
         build_with(
@@ -113,7 +135,6 @@ fn a_program_kept_out_of_the_store_has_state_for_one_generated_tree() {
             &[(support::CACHE_EXECUTABLES, "0")],
         );
     };
-    write_versioned_program(project);
     build("first");
     assert_eq!(run(project, "versioned"), "14");
 
