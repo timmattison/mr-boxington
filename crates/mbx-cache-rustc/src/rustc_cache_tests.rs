@@ -40,6 +40,10 @@ fn bypass_kinds_are_stable_and_field_independent() {
         BypassReason::AssembledFile(PathBuf::from("src/lib.rs")).kind(),
         "assembled-file"
     );
+    assert_eq!(
+        BypassReason::ExecutablesNotCached.kind(),
+        "executables-not-cached"
+    );
     // Two reasons of one kind group together despite differing fields.
     assert_eq!(
         BypassReason::UnmappedAbsolutePath(PathBuf::from("/a")).kind(),
@@ -61,6 +65,9 @@ fn actionable_bypasses_carry_remediation() {
             .unwrap();
     assert!(linker_remediation.contains("linker"));
     assert!(!linker_remediation.contains("RUSTFLAGS"));
+    let executables_remediation = BypassReason::ExecutablesNotCached.remediation().unwrap();
+    assert!(executables_remediation.contains("mbx settings set cache_executables true"));
+    assert!(executables_remediation.contains("MBX_CACHE_EXECUTABLES=1"));
     let database_remediation = BypassReason::LiveDatabase("DATABASE_URL".into())
         .remediation()
         .unwrap();

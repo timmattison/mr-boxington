@@ -3996,6 +3996,23 @@ incremental_max_size = "none"
         assert!(!settings.learned_incremental);
     }
 
+    /// A shim outside a session never loads the configuration, and takes the
+    /// constant for the default that the setting declares.
+    #[test]
+    fn cache_executables_has_one_default() {
+        let (_, settings) = configured_for_cli(None, &[]).unwrap();
+        assert_eq!(settings.cache_executables, DEFAULT_CACHE_EXECUTABLES);
+        assert_eq!(
+            CliSettings::default().cache_executables,
+            DEFAULT_CACHE_EXECUTABLES
+        );
+        for (value, expected) in [("1", true), ("0", false)] {
+            let (_, settings) =
+                configured_for_cli(None, &[("MBX_CACHE_EXECUTABLES", value)]).unwrap();
+            assert_eq!(settings.cache_executables, expected, "{value}");
+        }
+    }
+
     #[test]
     fn removed_incremental_cap_is_ignored_without_hiding_other_errors() {
         let (_, settings) = configured_for_cli(None, &[]).unwrap();

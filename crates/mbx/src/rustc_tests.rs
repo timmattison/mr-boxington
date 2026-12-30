@@ -2551,6 +2551,81 @@ fn a_link_bypass_keeps_state_for_any_unit_but_a_build_script() {
     ));
 }
 
+/// The unit's own crate is what an edit compiles again, so an executable that a
+/// setting keeps out of the store has state as one that is stored has.
+#[test]
+fn an_executable_kept_out_of_the_store_keeps_state() {
+    for arguments in [
+        ["--test", "--crate-name=rind"],
+        ["--crate-type=bin", "--crate-name=tool"],
+    ] {
+        let arguments = arguments.map(OsString::from);
+        assert!(
+            bypassed_unit_keeps_incremental_state(&arguments, Bypass::Executable),
+            "{arguments:?}"
+        );
+    }
+}
+
+/// Only the units that `cache_executables` is about, and only when rustc links.
+#[test]
+fn an_executable_is_a_linked_program_or_test() {
+    let links = |name: &str, arguments: &[&str]| {
+        let arguments: Vec<_> = arguments.iter().map(OsString::from).collect();
+        links_an_executable(&arguments, name)
+    };
+    for (name, arguments) in [
+        // A program, an example, and a library that Cargo builds as an example.
+        ("app", &["--crate-type", "bin", "--emit=dep-info,link"][..]),
+        (
+            "app",
+            &["--crate-type=bin", "--emit", "dep-info,link=/out/app"],
+        ),
+        // rustc links when nothing says what to write.
+        ("app", &["--crate-type=bin"]),
+        // The harness of a program, of a library, and of a proc macro.
+        ("app", &["--test", "--emit=dep-info,link"]),
+        (
+            "app",
+            &["--crate-type=lib", "--test", "--emit=dep-info,link"],
+        ),
+        (
+            "derive",
+            &["--crate-type=proc-macro", "--test", "--emit=dep-info,link"],
+        ),
+        // A program whose name only looks like that of a build script.
+        ("build_scripts", &["--crate-type=bin", "--emit=link"]),
+        // `harness = false`: Cargo names no crate type.
+        ("plain", &["--cfg", "test", "--emit=dep-info,link"]),
+    ] {
+        assert!(links(name, arguments), "{name}: {arguments:?}");
+    }
+    for (name, arguments) in [
+        (
+            "app",
+            &["--crate-type=lib", "--emit=dep-info,metadata,link"][..],
+        ),
+        ("app", &["--crate-type=rlib", "--emit=link"]),
+        (
+            "derive",
+            &["--crate-type=proc-macro", "--emit=dep-info,link"],
+        ),
+        (
+            "build_script_build",
+            &["--crate-type=bin", "--emit=dep-info,link"],
+        ),
+        ("app", &["--crate-type=cdylib", "--emit=dep-info,link"]),
+        // `cargo check` and Clippy.
+        ("app", &["--crate-type=bin", "--emit=dep-info,metadata"]),
+        ("app", &["--test", "--emit=dep-info,metadata"]),
+        ("plain", &["--cfg", "test", "--emit=dep-info,metadata"]),
+        // Cargo asks what a program is called and compiles none.
+        ("___", &["--crate-type=bin", "--print=file-names"]),
+    ] {
+        assert!(!links(name, arguments), "{name}: {arguments:?}");
+    }
+}
+
 /// A quote in a root is escaped in JSON diagnostics; it must still normalize to
 /// the placeholder, and restore as the receiving checkout's escaped spelling.
 #[test]
