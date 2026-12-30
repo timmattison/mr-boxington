@@ -81,6 +81,9 @@ impl BypassReason {
             Self::Incremental => Some(
                 "Set `MBX_INCREMENTAL=0`; mbx will then disable Cargo incremental state and cache the compilation.",
             ),
+            Self::ExecutablesNotCached => Some(
+                "Run `mbx settings set cache_executables true`, or set `MBX_CACHE_EXECUTABLES=1`, to cache test binaries and executables.",
+            ),
             Self::UnportableNativeLink(detail) if detail.contains("the `-B` directory") => Some(
                 "Point `-B` at a directory holding only linker executables, such as `ld` and the linker it links to.",
             ),
@@ -307,6 +310,10 @@ pub enum BypassReason {
     /// An output's name does not say whether it is a program or a library.
     #[error("rustc output name does not distinguish a program from a library: {0}")]
     AmbiguousOutputName(PathBuf),
+    /// The invocation links a test binary or an executable, and the user keeps
+    /// those out of the store.
+    #[error("test binaries and executables stay out of the store while `cache_executables` is off")]
+    ExecutablesNotCached,
     /// A native link would embed something no other checkout can reproduce.
     #[error("native link is not reproducible across checkouts: {0}")]
     UnportableNativeLink(String),

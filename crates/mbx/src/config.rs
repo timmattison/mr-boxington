@@ -1551,6 +1551,10 @@ pub(crate) struct SweepTriggers {
 /// with `mbx explain`.
 pub(crate) const DEFAULT_EVENTS_MAX_SIZE: u64 = 16 * 1024 * 1024;
 
+/// The declared default of `cache_executables`, for a compiler shim that no
+/// session told what the setting is.
+pub(crate) const DEFAULT_CACHE_EXECUTABLES: bool = false;
+
 /// Settings only the command line consumes.
 ///
 /// `Config` is a public struct callers can construct, so a knob the binary
@@ -1600,7 +1604,7 @@ impl Default for CliSettings {
             retired_seed_setting: false,
             removed_incremental_cap: false,
             cache_links: true,
-            cache_executables: false,
+            cache_executables: DEFAULT_CACHE_EXECUTABLES,
             blaze: false,
             events_max_size: Some(DEFAULT_EVENTS_MAX_SIZE),
         }

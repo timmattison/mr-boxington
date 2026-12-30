@@ -4,7 +4,7 @@
 use super::*;
 
 const SETTING: &str = "cache_executables";
-const VARIABLE: &str = "MBX_CACHE_EXECUTABLES";
+const VARIABLE: &str = support::CACHE_EXECUTABLES;
 
 /// `mbx` with no answer for the setting in its environment, which is what a
 /// machine with no configuration has.

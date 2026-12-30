@@ -2,6 +2,9 @@
 
 use std::process::Command;
 
+/// Whether mbx stores test binaries and executables.
+pub const CACHE_EXECUTABLES: &str = "MBX_CACHE_EXECUTABLES";
+
 /// Hide the developer's own mbx setup from the child: the settings it reads
 /// from the environment, and on Unix the directories it reads a global
 /// `config.toml` from. `test/test_helper/common_setup.bash` does the same for
@@ -10,8 +13,13 @@ use std::process::Command;
 ///
 /// Every test names the settings it needs after this, so a scrubbed variable
 /// that a test cares about comes back with the test's own value.
+///
+/// One setting does not start at its default: these tests cache executables,
+/// because most of them are about how mbx stores and restores one. A test of
+/// the default removes [`CACHE_EXECUTABLES`] again.
 pub fn isolate_host(command: &mut Command) -> &mut Command {
     scrub_settings(command);
+    command.env(CACHE_EXECUTABLES, "1");
     #[cfg(unix)]
     {
         let real_home = std::env::var_os("HOME").map(std::path::PathBuf::from);

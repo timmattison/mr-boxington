@@ -317,6 +317,18 @@ fn compile_cached(
     // refuse is left as is, since parsing fails on it below anyway.
     let expanded = RustcInvocation::expand_arguments(arguments);
     let scanned = expanded.as_deref().unwrap_or(arguments);
+    // Asked before the invocation is parsed or its linker is identified. The
+    // answer is about the kind of unit, so it is the reason to report even for
+    // a link that mbx could not describe.
+    if cache_native_links
+        && !session::cache_executables_requested()
+        && links_an_executable(
+            scanned,
+            &session::crate_name_argument(scanned).unwrap_or_default(),
+        )
+    {
+        return Err(BypassReason::ExecutablesNotCached.into());
+    }
     // A platform without native-link action caching still needs to observe a
     // build-script executable so execution caching can key it by its exact
     // bytes. Parsing it is safe: the linked output itself is not published.
@@ -3850,8 +3862,19 @@ pub(crate) enum Bypass {
     /// SDK, an unportable link option, or an unmodeled link argument or
     /// native library.
     LinkOnly,
+    /// `cache_executables` keeps this test binary or executable out of the
+    /// store.
+    Executable,
     /// Anything else, such as a `staticlib` crate type.
     Other,
+}
+
+impl Bypass {
+    /// Why the compilation had no lookup, for its event row. The other
+    /// bypasses say so in the bypass reason alone.
+    pub(crate) fn skip_reason(self) -> Option<&'static str> {
+        (self == Self::Executable).then(|| BypassReason::ExecutablesNotCached.kind())
+    }
 }
 
 /// The incremental flag for a workspace unit that mbx cannot cache.
@@ -4647,6 +4670,24 @@ pub(crate) fn compiler_unit_kind(
     } else {
         None
     }
+}
+
+/// Whether rustc links a test binary or an executable, which is what
+/// `cache_executables` is about: a test harness, a program, an example, or a
+/// benchmark. A proc macro and a build script are not among them, and neither
+/// is a compilation that links nothing, such as a `cargo check`.
+///
+/// Decided from the arguments alone, so that it gives one answer for a live
+/// compilation and for one the store describes.
+pub(crate) fn links_an_executable(arguments: &[OsString], crate_name: &str) -> bool {
+    !session::is_compiler_query(arguments)
+        && session::emits_link(arguments)
+        && match compiler_unit_kind(arguments, crate_name).as_deref() {
+            Some("bin" | "test") => true,
+            Some(_) => false,
+            // Cargo names no crate type for a target with `harness = false`.
+            None => compiles_a_program(arguments),
+        }
 }
 
 /// A record this version cannot read is treated as no record: the cost is one
