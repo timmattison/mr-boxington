@@ -16,11 +16,14 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
+# Only the jdx organization has the Namespace runners and their cache. A fork uses
+# GitHub-hosted runners, because a job that no runner takes waits in the queue
+# without an error. scripts/test-ci-runners.py checks each job.
 jobs:
   # Lint, policy, and documentation checks. They share no state with the Linux
   # tests below, so the two jobs run side by side instead of one after the other.
   lint:
-    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
+    runs-on: ${{ github.repository_owner == 'jdx' && 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,7 +34,8 @@ jobs:
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           minimum_release_age: 0s
-      - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+      - if: github.repository_owner == 'jdx'
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
       - name: Install Rust lint components and test target
@@ -46,6 +50,8 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
       - name: Test benchmark driver
         run: python3 -m unittest discover -s benchmarks -p 'test_*.py'
+      - name: Test runner selection
+        run: python3 scripts/test-ci-runners.py
       # Bans, licenses, and sources are policy over the manifests, so they always
       # gate. The advisory database changes on its own, so a PR is held to it only
       # when it touches the dependency graph; the daily advisories workflow
@@ -83,7 +89,7 @@ jobs:
 
   # Build and test on the host Linux target; musl, macOS, and Windows follow below.
   linux:
-    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
+    runs-on: ${{ github.repository_owner == 'jdx' && 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -93,7 +99,8 @@ jobs:
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           minimum_release_age: 0s
-      - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+      - if: github.repository_owner == 'jdx'
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
       - name: Install Rust test target
@@ -122,7 +129,7 @@ jobs:
           - os: ubuntu-latest
             runner: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
             target: x86_64-unknown-linux-musl
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ github.repository_owner == 'jdx' && matrix.runner || matrix.os }}
     timeout-minutes: 30
     env:
       # Empty for the host-target jobs, which pass no `--target` at all and
@@ -143,7 +150,7 @@ jobs:
         uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           minimum_release_age: 0s
-      - if: matrix.os != 'windows-latest'
+      - if: matrix.os != 'windows-latest' && github.repository_owner == 'jdx'
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
@@ -210,7 +217,7 @@ jobs:
       - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
 
   compatibility:
-    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
+    runs-on: ${{ github.repository_owner == 'jdx' && 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' || 'ubuntu-latest' }}
     timeout-minutes: 15
     env:
       RUSTUP_TOOLCHAIN: "1.91"
@@ -220,7 +227,8 @@ jobs:
           persist-credentials: false
       - name: Install the minimum supported Rust toolchain
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+      - if: github.repository_owner == 'jdx'
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
       - name: Check MSRV
@@ -264,7 +272,7 @@ jobs:
   # stable; the fixtures it drives build under the latest nightly, so upcoming
   # Cargo changes reach mbx here before they reach a stable release.
   nightly:
-    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
+    runs-on: ${{ github.repository_owner == 'jdx' && 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -272,7 +280,8 @@ jobs:
           persist-credentials: false
       - name: Install nightly
         run: rustup toolchain install nightly --profile minimal
-      - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+      - if: github.repository_owner == 'jdx'
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
       - name: Build the end-to-end tests
@@ -297,7 +306,7 @@ jobs:
       - linux
       - nightly
       - test
-    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
+    runs-on: ${{ github.repository_owner == 'jdx' && 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' || 'ubuntu-latest' }}
     timeout-minutes: 1
     # Run on success or upstream failure but skip when the workflow is cancelled
     # — `always()` would override `cancel-in-progress` and waste a runner.

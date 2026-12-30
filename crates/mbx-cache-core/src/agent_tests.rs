@@ -9960,3 +9960,150 @@ async fn a_build_with_something_to_add_writes_over_the_newest_manifest() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn a_prefetch_leaves_the_outputs_of_a_refused_action_remote() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    mock_agent_capabilities(&mut server, serde_json::json!({})).await;
+    let mut mocks = Vec::new();
+    let mut actions = Vec::new();
+    for (name, output_requests) in [("refused", 0), ("wanted", 1)] {
+        let descriptor = format!("{name} descriptor").into_bytes();
+        let action = CacheDigest::blake3(&descriptor);
+        let output = format!("{name} output").into_bytes();
+        let output_digest = CacheDigest::blake3(&output);
+        let tree = canonical_json(&serde_json::json!({
+            "directories": [],
+            "files": [{
+                "digest": output_digest,
+                "executable": false,
+                "mode": 420,
+                "name": name,
+            }],
+            "symlinks": [],
+            "version": 1,
+        }))
+        .unwrap();
+        let output_root = CacheDigest::blake3(&tree);
+        let result = RemoteActionResult {
+            action: action.clone(),
+            metadata: None,
+            output_root: Some(output_root.clone()),
+            version: 1,
+        };
+        mocks.push(
+            server
+                .mock("GET", action_path(&action).as_str())
+                .with_status(200)
+                .with_header("content-type", ACTION_RESULT_MEDIA_TYPE)
+                .with_body(serde_json::to_vec(&result).unwrap())
+                .expect(1)
+                .create_async()
+                .await,
+        );
+        for (digest, body, requests) in [
+            (&action, descriptor, 1),
+            (&output_root, tree, 1),
+            (&output_digest, output, output_requests),
+        ] {
+            mocks.push(
+                server
+                    .mock("GET", blob_path(digest).as_str())
+                    .with_status(200)
+                    .with_body(body)
+                    .expect(requests)
+                    .create_async()
+                    .await,
+            );
+        }
+        actions.push(action);
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let session = || {
+        let filtered = Arc::clone(&seen);
+        remote_agent(
+            &server,
+            directory.path().join("reader"),
+            RemoteCacheMode::ReadOnly,
+        )
+        .with_prefetch_filter(move |adapter, descriptor| {
+            filtered
+                .lock()
+                .unwrap()
+                .push((adapter.to_owned(), descriptor.to_vec()));
+            descriptor != b"refused descriptor"
+        })
+    };
+    let agent = session();
+
+    for action in &actions {
+        agent
+            .prefetch_action(action.clone(), "rustc".into())
+            .await
+            .unwrap();
+    }
+
+    for mock in mocks {
+        mock.assert_async().await;
+    }
+    assert_eq!(agent.actions.find(&actions[0]).unwrap(), None);
+    assert!(agent.actions.find(&actions[1]).unwrap().is_some());
+    assert_eq!(agent.stats().prefetched_actions, 1);
+    assert_eq!(
+        std::mem::take(&mut *seen.lock().unwrap()),
+        [
+            ("rustc".to_owned(), b"refused descriptor".to_vec()),
+            ("rustc".to_owned(), b"wanted descriptor".to_vec()),
+        ]
+    );
+
+    // A later session has the descriptor of the one and the result of the
+    // other, so it has nothing to ask the remote. A local result needs no
+    // filter.
+    let later = session();
+    let predictions: Vec<_> = actions.iter().map(rustc_prediction).collect();
+    later.prefetch_predictions(predictions.iter()).await;
+    assert_eq!(later.stats().remote_action_lookups, 0);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("rustc".to_owned(), b"refused descriptor".to_vec())]
+    );
+}
+
+fn rustc_prediction(action: &CacheDigest) -> ActionPrediction {
+    ActionPrediction {
+        invocation: action.clone(),
+        action: action.clone(),
+        adapter: "rustc".into(),
+        payload: "{}".into(),
+    }
+}
+
+/// A prefetch asks for a limited number of actions. Refused ones that recorded
+/// more compiler time must not use up that number.
+#[tokio::test]
+async fn known_refused_actions_take_no_place_of_a_wanted_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = mockito::Server::new_async().await;
+    let agent = remote_agent(
+        &server,
+        directory.path().join("reader"),
+        RemoteCacheMode::ReadOnly,
+    )
+    .with_prefetch_filter(|_, _| false);
+    let mut predictions = vec![rustc_prediction(&CacheDigest::blake3(b"not local"))];
+    for index in 0..MAX_PREFETCH_ACTIONS {
+        let descriptor = format!("refused {index}").into_bytes();
+        let action = CacheDigest::blake3(&descriptor);
+        agent.cas.store_bytes(&action, &descriptor).unwrap();
+        predictions.push(ActionPrediction {
+            payload: r#"{"compiler_duration_ns":1}"#.into(),
+            ..rustc_prediction(&action)
+        });
+    }
+
+    agent.prefetch_predictions(predictions.iter()).await;
+
+    assert_eq!(agent.stats().remote_action_lookups, 1);
+}

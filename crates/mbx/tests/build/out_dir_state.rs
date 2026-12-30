@@ -8,24 +8,25 @@ use super::*;
 /// A program whose build script copies `version.txt` to `version.res`, which
 /// no source reads, and generates a module with a warning in it.
 fn write_versioned_program(directory: &Path) {
+    write_versioned_program_with(directory, "");
+}
+
+/// [`write_versioned_program`], with more for its build script to do.
+fn write_versioned_program_with(directory: &Path, more: &str) {
     std::fs::create_dir_all(directory.join("src")).unwrap();
     std::fs::write(
         directory.join("Cargo.toml"),
         "[package]\nname = \"versioned\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .unwrap();
-    std::fs::write(
-        directory.join("build.rs"),
-        r#"use std::{env, fs, path::PathBuf};
+    let script = r#"use std::{env, fs, path::PathBuf};
 fn main() {
     println!("cargo:rerun-if-changed=version.txt");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     fs::write(out.join("generated.rs"), "pub const BASE: u32 = 7;\nfn unused_generated() {}\n").unwrap();
     fs::copy("version.txt", out.join("version.res")).unwrap();
-}
-"#,
-    )
-    .unwrap();
+"#;
+    std::fs::write(directory.join("build.rs"), [script, more, "}\n"].concat()).unwrap();
     std::fs::write(directory.join("version.txt"), "1").unwrap();
     std::fs::write(
         directory.join("src/unedited.rs"),
@@ -92,6 +93,75 @@ fn a_program_keeps_its_state_when_its_build_script_writes_something_else() {
     assert!(
         reused_objects(store.path(), "versioned") > 0,
         "rustc discarded the state of a program whose build script wrote another file"
+    );
+}
+
+/// A program that `cache_executables` keeps out of the store compiles in
+/// Cargo's own `OUT_DIR`, whose path says nothing about its content. Its state
+/// is good for one content only.
+#[test]
+fn a_program_kept_out_of_the_store_has_state_for_one_generated_tree() {
+    let project = tempfile::tempdir().unwrap();
+    write_versioned_program(project.path());
+    assert_state_for_one_generated_tree(project.path());
+}
+
+/// A link in `OUT_DIR`, as to a versioned library, is part of that content.
+#[cfg(unix)]
+#[test]
+fn a_program_with_a_link_in_out_dir_has_state_for_one_generated_tree() {
+    let project = tempfile::tempdir().unwrap();
+    write_versioned_program_with(
+        project.path(),
+        r#"    let link = out.join("version.link");
+    let _ = fs::remove_file(&link);
+    std::os::unix::fs::symlink("version.res", link).unwrap();
+"#,
+    );
+    assert_state_for_one_generated_tree(project.path());
+}
+
+/// Build a versioned program that is kept out of the store, through edits of
+/// its source and one change of what its build script writes.
+fn assert_state_for_one_generated_tree(project: &Path) {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let build = |name: &str| {
+        let report = reports.path().join(format!("{name}.json"));
+        build_with(
+            project,
+            store.path(),
+            &report,
+            &[(support::CACHE_EXECUTABLES, "0")],
+        );
+    };
+    build("first");
+    assert_eq!(run(project, "versioned"), "14");
+
+    // The build script does not run again, so the tree stays the same.
+    edit_program(project, 1);
+    build("edit");
+    assert_eq!(run(project, "versioned"), "15");
+    assert!(reused_objects(store.path(), "versioned") > 0);
+
+    edit_program(project, 2);
+    std::fs::write(project.join("version.txt"), "2").unwrap();
+    build("commit");
+    assert_eq!(run(project, "versioned"), "16");
+
+    edit_program(project, 3);
+    build("edit again");
+    assert_eq!(run(project, "versioned"), "17");
+
+    let found = |source: &str, reason: Option<&str>| (source.into(), reason.map(str::to_string));
+    assert_eq!(
+        bypassed_incremental_states(store.path()),
+        [
+            found("cold", Some("no-earlier-state")),
+            found("existing", None),
+            found("cold", Some("discarded")),
+            found("existing", None),
+        ]
     );
 }
 
@@ -177,8 +247,24 @@ struct Embedded {
 ))]
 const MODULE: &str = "#[macro_use] mod blob_path;";
 
+/// The ways in which mbx compiles a program with incremental state: one whose
+/// executable it stores, one whose executable `cache_executables` keeps out of
+/// the store, and one whose link it cannot describe.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const COMPILATIONS: [(&str, &[(&str, &str)]); 3] = [
+    ("stored", &[(support::CACHE_EXECUTABLES, "1")]),
+    ("kept out", &[(support::CACHE_EXECUTABLES, "0")]),
+    (
+        "link not described",
+        &[(support::CACHE_EXECUTABLES, "1"), ("RUSTFLAGS", "-Crpath")],
+    ),
+];
+
 /// rustc does not track what `.incbin` reads. However the program names the
-/// file, a new one must reach the binary.
+/// file, and however mbx compiles it, a new file must reach the binary.
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -256,23 +342,30 @@ fn a_file_only_the_assembler_reads_is_never_stale() {
     let stale: Vec<_> = std::thread::scope(|scope| {
         let checks: Vec<_> = cases
             .iter()
-            .map(|embedded| scope.spawn(|| stale_builds(embedded)))
+            .flat_map(|embedded| COMPILATIONS.map(|compilation| (embedded, compilation)))
+            .map(|(embedded, (compilation, settings))| {
+                let builds = scope.spawn(|| stale_builds(embedded, settings));
+                (compilation, builds)
+            })
             .collect();
         checks
             .into_iter()
-            .flat_map(|check| check.join().unwrap())
+            .flat_map(|(compilation, builds)| {
+                let builds = builds.join().unwrap();
+                builds.into_iter().map(move |build| (compilation, build))
+            })
             .collect()
     });
     assert!(stale.is_empty(), "the old file was embedded: {stale:?}");
 }
 
-/// Builds the program after each change to the file, and returns what those
-/// printed that did not hold the new one.
+/// Builds the program with `compilation` after each change to the file, and
+/// returns what those printed that did not hold the new one.
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn stale_builds(embedded: &Embedded) -> Vec<(&'static str, String)> {
+fn stale_builds(embedded: &Embedded, compilation: &[(&str, &str)]) -> Vec<(&'static str, String)> {
     let Embedded {
         script,
         path,
@@ -364,7 +457,7 @@ fn stale_builds(embedded: &Embedded) -> Vec<(&'static str, String)> {
             project,
             store.path(),
             &reports.path().join(format!("{index}.json")),
-            settings,
+            &[compilation, settings].concat(),
         );
         let printed = run(project, "embeds");
         if printed != format!("{blob}{index}") {

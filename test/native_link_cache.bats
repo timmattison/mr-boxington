@@ -7,8 +7,8 @@ setup() {
   export CARGO_HOME="${CARGO_HOME:-$developer_home/.cargo}"
   _common_setup
 
-  # MBX_CACHE_LINKS above all: two cases here state what an unconfigured
-  # machine does, and an inherited value would answer for it -- a leftover
+  # MBX_CACHE_LINKS above all: the cases that do not set it state what its
+  # default does, and an inherited value would answer for it -- a leftover
   # 1 hiding a regression in the default, a leftover 0 failing the counts.
   unset CARGO_TARGET_DIR MBX_INCREMENTAL CARGO_INCREMENTAL CI MBX_CACHE_LINKS
   export MBX_CACHE_DIR="$BATS_TEST_TMPDIR/store"
@@ -188,12 +188,13 @@ without_carried_state() {
   assert_success
 }
 
-@test "a linked test binary is cached without being asked for" {
+@test "a linked test binary is cached with only cache_executables on" {
   local first_target="$BATS_TEST_TMPDIR/default-first"
   local second_target="$BATS_TEST_TMPDIR/default-second"
   local warm_report="$BATS_TEST_TMPDIR/default-warm.json"
 
-  # No MBX_CACHE_LINKS anywhere: this is what an unconfigured machine does.
+  # No MBX_CACHE_LINKS anywhere: the common setup turns on cache_executables,
+  # and the default of cache_links does the rest.
   run env \
     CARGO_TARGET_DIR="$first_target" \
     "$MBX_BIN" test --offline --no-run --manifest-path "$PROJECT/Cargo.toml"
@@ -204,7 +205,7 @@ without_carried_state() {
     MBX_STATS_REPORT="$warm_report" \
     "$MBX_BIN" test --offline --no-run --manifest-path "$PROJECT/Cargo.toml"
   assert_success
-  # The library and the linked test binary, as in the asked-for case above.
+  # The library and the linked test binary, as in the case above that sets both.
   run grep -E '"hits"[[:space:]]*:[[:space:]]*[2-9]' "$warm_report"
   assert_success
 

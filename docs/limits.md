@@ -13,7 +13,8 @@ action gets no reuse. Run the build through `mbx explain` (for example,
 | --- | --- |
 | Rust compilations without a link | Eligible when inputs can be modeled |
 | Rust libraries naming a native library (`-l`) | Eligible; a `-l static` archive is hashed into the key |
-| Native executables, tests, and proc macros | Eligible on described Linux, macOS, and Windows hosts |
+| Native proc macros and build-script binaries | Eligible on described Linux, macOS, and Windows hosts |
+| Native executables and tests | Eligible on the same hosts with [`cache_executables`](#test-binaries-and-executables) on; off by default |
 | Built-in self-contained WebAssembly links | Eligible for the targets listed below |
 | Build-script execution | Eligible using Cargo's declared freshness inputs |
 | C and C++ object compilation | Eligible through supported compiler wrappers |
@@ -287,9 +288,10 @@ objects, and system libraries that rustc's
 
 ### WebAssembly links
 
-WebAssembly needs nothing extra. A binary, test, or `cdylib` for one of these
-built-in targets uses its compiler-bundled self-contained linker, so mbx caches
-it on every platform:
+WebAssembly needs no description of the host. A binary, test, or `cdylib` for
+one of these built-in targets uses its compiler-bundled self-contained linker,
+so mbx can cache it on every platform. While `cache_links` is on, a binary or a
+test also needs [`cache_executables`](#test-binaries-and-executables):
 
 - `wasm32-unknown-unknown`
 - `wasm32-wasip1` and `wasm32-wasip1-threads`
@@ -311,8 +313,10 @@ identity. A WebAssembly link still bypasses when it uses:
 
 ### Host links
 
-mbx caches host test binaries, executables, and proc macros on Linux, macOS,
-and Windows by putting the rest of the link into the key:
+mbx can cache host proc macros, build scripts, and, with
+[`cache_executables`](#test-binaries-and-executables) on, test binaries and
+executables. It does so on Linux, macOS, and Windows by putting the rest of the
+link into the key:
 
 | Host | The key also identifies |
 | --- | --- |
@@ -324,7 +328,8 @@ Two hosts that differ in any of those produce different keys and miss. On Linux
 the key also holds `LD_RUN_PATH`. On Windows a link bypasses while `LINK` or
 `_LINK_` is set, because the linker adds the options in them to its command line.
 [`cache_links`](/configuration#cache-links) (`MBX_CACHE_LINKS=0`) turns
-native-link caching off.
+native-link caching off. [`cache_executables`](#test-binaries-and-executables)
+decides whether test binaries and executables are cached while it is on.
 
 A host `cdylib` is cached the same way on Linux. On macOS a `cdylib` records
 its own output path as its install name, and on Windows it leaves an import
@@ -341,6 +346,39 @@ to `false` turns that off, unless
 [`shared_incremental`](/configuration#shared-incremental) is on: either one
 keeps this state by itself. The exception is CI with `shared_incremental` on,
 where nothing would carry it to the next runner.
+
+### Test binaries and executables {#test-binaries-and-executables}
+
+[`cache_executables`](/configuration#cache-executables) is off by default. mbx
+then does not look up or store a test harness, program, example, or benchmark.
+rustc links each of them again in each target directory. These files are large,
+and most of them change with each edit, so few builds can restore one. Without
+them, the store has more space for libraries.
+
+To cache them too, turn the setting on:
+
+```sh
+mbx settings set cache_executables true
+```
+
+`MBX_CACHE_EXECUTABLES=1` turns it on for one command.
+
+- Proc macros and build-script binaries are not affected. They obey only
+  `cache_links`.
+- A compilation that links nothing is not affected, so `cargo check` and Clippy
+  can restore a program or a test as before.
+- The setting has an effect only while `cache_links` is on. With `cache_links`
+  off, no native link is cached, but a program or a test for a
+  [built-in WebAssembly target](#webassembly-links) is stored with either value
+  of `cache_executables`. To keep those out of the store too, leave
+  `cache_links` on.
+- An executable that an earlier build stored stays in the store until
+  `mbx gc` evicts it.
+
+A compilation that this setting keeps out of the cache is a bypass with the
+reason `executables-not-cached`. `mbx explain` and `mbx analyze` show it.
+
+### Hosts that cannot be described
 
 Some hosts cannot be described. They get no linker identity, so none of their
 native links are cached:
@@ -365,10 +403,15 @@ having pinned what it stood for. Those links appear in `mbx explain` like any
 other bypass.
 
 A workspace test, binary, example, or proc macro whose link bypasses for one
-of these reasons, or for any reason in the next section, still compiles with
-its own incremental state, as an uncached library does. Only the link stays
-out of the cache; an edit recompiles only what changed. Build scripts are
-left out. The same settings control this as for an uncached library:
+of these reasons, for any reason in the next section, or because
+`cache_executables` is off, still compiles with its own incremental state, as an
+uncached library does. Only the link stays out of the cache; an edit recompiles
+only what changed. When the build script writes other files to `OUT_DIR`, mbx
+discards that state, because rustc does not notice each such change. mbx cannot
+make that comparison when `OUT_DIR` holds a dangling link, a link to a
+directory outside `OUT_DIR`, or a file name with a backslash or a newline. The
+unit then compiles without that state. Build scripts are left out. The same
+settings control this as for an uncached library:
 [`learned_incremental`](/incremental) (`MBX_LEARNED_INCREMENTAL=0`) turns it
 off only when `eager_incremental` and `shared_incremental` are off.
 

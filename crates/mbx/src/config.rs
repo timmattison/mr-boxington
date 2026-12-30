@@ -555,14 +555,17 @@ pub(crate) struct RawConfig {
     savings: String,
     /// Cache natively linked test binaries, executables, and proc macros.
     ///
+    /// Test binaries and executables also need `cache_executables`.
+    ///
     /// On Linux, `cdylib`s are cached too. Only links for the host qualify: a
     /// binary, test, or `cdylib` built with an explicit `--target`, including
     /// one set by `build.target`, still links normally even when it names the
-    /// host triple. The built-in WebAssembly targets are cached regardless of
-    /// this setting. On macOS this also passes ld64 `-oso_prefix` so a
-    /// debug-info link's debug map stops naming this checkout, which is what
-    /// lets the link cache. Supported on Linux, macOS, and Windows; a link mbx
-    /// cannot describe exactly still links normally.
+    /// host triple. The built-in WebAssembly targets do not need this setting,
+    /// but while it is on, their programs and tests need `cache_executables`
+    /// too. On macOS this also passes ld64 `-oso_prefix` so a debug-info link's
+    /// debug map stops naming this checkout, which is what lets the link cache.
+    /// Supported on Linux, macOS, and Windows; a link mbx cannot describe
+    /// exactly still links normally.
     #[usage(
         key = "cache_links",
         env = "MBX_CACHE_LINKS",
@@ -570,6 +573,25 @@ pub(crate) struct RawConfig {
         scope = "env"
     )]
     cache_links: bool,
+    /// Keep test binaries and executables in the store.
+    ///
+    /// Off by default. mbx then links each test harness, program, example, and
+    /// benchmark again in each target directory, and the store has more space
+    /// for libraries. These files are large, and most of them change with each
+    /// edit, so few builds can restore one. An executable that an earlier build
+    /// stored stays until `mbx gc` evicts it. Proc macros and build scripts are
+    /// not affected: they obey only `cache_links`. Compilations that link
+    /// nothing, which is what `cargo check` and Clippy run, stay cached.
+    ///
+    /// This setting has an effect only while `cache_links` is on. It then covers
+    /// a WebAssembly program or test too. With `cache_links` off, mbx stores a
+    /// WebAssembly program or test with either value of this setting.
+    #[usage(
+        key = "cache_executables",
+        env = "MBX_CACHE_EXECUTABLES",
+        default = false
+    )]
+    cache_executables: bool,
     /// Append the full reason for every bypassed compilation to this path.
     #[usage(key = "bypass_log", env = "MBX_BYPASS_LOG", scope = "env")]
     _bypass_log: Option<PathBuf>,
@@ -1533,6 +1555,10 @@ pub(crate) struct SweepTriggers {
 /// with `mbx explain`.
 pub(crate) const DEFAULT_EVENTS_MAX_SIZE: u64 = 16 * 1024 * 1024;
 
+/// The declared default of `cache_executables`, for a compiler shim that no
+/// session told what the setting is.
+pub(crate) const DEFAULT_CACHE_EXECUTABLES: bool = false;
+
 /// Settings only the command line consumes.
 ///
 /// `Config` is a public struct callers can construct, so a knob the binary
@@ -1556,11 +1582,23 @@ pub(crate) struct CliSettings {
     pub removed_incremental_cap: bool,
     /// Whether natively linked programs may be cached.
     pub cache_links: bool,
+    /// Whether test binaries and executables are among them. Proc macros and
+    /// build scripts obey only `cache_links`.
+    pub cache_executables: bool,
     /// Whether the Cargo shim sends dev builds through blaze.
     pub blaze: bool,
     /// How many bytes of per-compilation rows one build may record; `None` is
     /// no limit.
     pub events_max_size: Option<u64>,
+}
+
+impl CliSettings {
+    /// Whether a build asks the cache for test binaries and executables. With
+    /// `cache_links` off or not supported, mbx still looks up WebAssembly
+    /// programs, so `cache_executables` then has no effect.
+    pub(crate) fn looks_up_executables(&self) -> bool {
+        self.cache_executables || !(self.cache_links && crate::session::cache_links_supported())
+    }
 }
 
 /// Matches the declared defaults: a derived `Default` would silence the savings
@@ -1579,6 +1617,7 @@ impl Default for CliSettings {
             retired_seed_setting: false,
             removed_incremental_cap: false,
             cache_links: true,
+            cache_executables: DEFAULT_CACHE_EXECUTABLES,
             blaze: false,
             events_max_size: Some(DEFAULT_EVENTS_MAX_SIZE),
         }
@@ -2135,6 +2174,7 @@ impl Config {
                 retired_seed_setting: false,
                 removed_incremental_cap: false,
                 cache_links: raw.cache_links,
+                cache_executables: raw.cache_executables,
                 blaze: raw.blaze,
                 events_max_size: parse_optional_byte_size(&raw.events_max_size)
                     .wrap_err(Invalid("events_max_size"))?,
@@ -2667,6 +2707,29 @@ mod tests {
     /// The disk size the tests below resolve scaled budgets against, so an
     /// assertion describes the scaling rule rather than the disk running it.
     const TEST_DISK: u64 = 400 * GIB;
+
+    #[test]
+    fn a_build_looks_up_executables_unless_only_that_setting_keeps_them_out() {
+        let supported = crate::session::cache_links_supported();
+        for (cache_links, cache_executables, expected) in [
+            (true, true, true),
+            (true, false, !supported),
+            (false, true, true),
+            (false, false, true),
+        ] {
+            let settings = CliSettings {
+                cache_links,
+                cache_executables,
+                ..CliSettings::default()
+            };
+            assert_eq!(
+                settings.looks_up_executables(),
+                expected,
+                "cache_links={cache_links} cache_executables={cache_executables}"
+            );
+        }
+    }
+
     const CACHE_ROOT_EMPTY_TEST_CHILD: &str = "MBX_CONFIG_TEST_CACHE_ROOT_EMPTY_CHILD";
 
     #[cfg(unix)]
@@ -3967,6 +4030,23 @@ incremental_max_size = "none"
 
         let (_, settings) = configured_for_cli(None, &[("MBX_LEARNED_INCREMENTAL", "0")]).unwrap();
         assert!(!settings.learned_incremental);
+    }
+
+    /// A shim outside a session never loads the configuration, and takes the
+    /// constant for the default that the setting declares.
+    #[test]
+    fn cache_executables_has_one_default() {
+        let (_, settings) = configured_for_cli(None, &[]).unwrap();
+        assert_eq!(settings.cache_executables, DEFAULT_CACHE_EXECUTABLES);
+        assert_eq!(
+            CliSettings::default().cache_executables,
+            DEFAULT_CACHE_EXECUTABLES
+        );
+        for (value, expected) in [("1", true), ("0", false)] {
+            let (_, settings) =
+                configured_for_cli(None, &[("MBX_CACHE_EXECUTABLES", value)]).unwrap();
+            assert_eq!(settings.cache_executables, expected, "{value}");
+        }
     }
 
     #[test]

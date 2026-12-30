@@ -17,7 +17,7 @@ pub struct CompileMetadata {
     pub unit_kind: Option<String>,
     /// Why a compilation ran without a cache lookup: `private-dependency`,
     /// `eager`, `unshareable-key`, `hot-reuse`, `prediction-error`,
-    /// `no-prediction`, or `other`.
+    /// `no-prediction`, `executables-not-cached`, or `other`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_reason: Option<String>,
     /// Crates whose private artifacts this unit links, sorted, at most four.
@@ -76,8 +76,8 @@ pub struct IncrementalState {
     ///   compilation failed, was interrupted, or is still running.
     /// - `collected-size`, `collected-age`, `collected-disk`: garbage
     ///   collection removed it for the size budget, its age, or free space.
-    /// - `discarded`: mbx removed it after a compilation, because it could
-    ///   have hidden a changed file.
+    /// - `discarded`: mbx removed it, because it could have hidden a changed
+    ///   file.
     /// - `rustc-failed`: mbx removed it because rustc failed when it started
     ///   from it.
     /// - `empty-directory`: any of these, as versions before the reasons

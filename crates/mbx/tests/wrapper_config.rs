@@ -265,6 +265,8 @@ fi
                 .unwrap_or_else(|| self.root.join(format!("cache-{name}")));
             command
                 .env("MBX_CACHE_DIR", cache)
+                // The fixture is a program, and these tests look for its hits.
+                .env("MBX_CACHE_EXECUTABLES", "1")
                 .env("MBX_GC_AUTO", "0")
                 .env("MBX_STATS_REPORT", report)
                 .env("MBX_BYPASS_LOG", bypass_log);

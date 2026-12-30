@@ -414,6 +414,9 @@ fn queue_prefetch_directory(
 /// See [`CacheAgent::with_task_loader`].
 pub type TaskLoader = dyn for<'a> Fn(&'a CacheAgent, &'a str) -> BoxFuture<'a, ()> + Send + Sync;
 
+/// See [`CacheAgent::with_prefetch_filter`].
+type PrefetchFilter = dyn Fn(&str, &[u8]) -> bool + Send + Sync;
+
 /// Shared state for an agent hosted by the process that owns a build session.
 ///
 /// Transport listeners deliberately live in the embedder so the session
@@ -436,6 +439,8 @@ pub struct CacheAgent {
     /// Loads a task the first time a request names it, so a connection that
     /// only reports a bypass never waits for a manifest it will not read.
     task_loader: Option<Arc<TaskLoader>>,
+    /// Which actions a prefetch downloads the outputs of; `None` is all.
+    prefetch_filter: Option<Arc<PrefetchFilter>>,
     executable_identities: Arc<Mutex<BTreeMap<ExecutableIdentityKey, Vec<u8>>>>,
     /// Where identities pinned to their executables outlive the session.
     identity_dir: Arc<PathBuf>,
@@ -1119,6 +1124,7 @@ impl CacheAgent {
             observer: None,
             observer_emission: Arc::new(Mutex::new(())),
             task_loader: None,
+            prefetch_filter: None,
             executable_identities: Arc::new(Mutex::new(BTreeMap::new())),
             identity_dir: Arc::new(cache_dir.join("executable-identities").join("v1")),
             manifest_dir: Arc::new(task_manifest_dir(&cache_dir)),
@@ -1195,6 +1201,23 @@ impl CacheAgent {
     #[must_use]
     pub fn with_space_reserve(mut self, reserve: crate::SpaceReserve) -> Self {
         self.cas = self.cas.with_space_reserve(reserve);
+        self
+    }
+
+    /// Choose which predicted actions a prefetch downloads the outputs of.
+    ///
+    /// The filter is called with the adapter name and the bytes of the action
+    /// descriptor, which the prefetch downloads before the outputs. A result
+    /// of `false` leaves the outputs remote. The descriptor stays in the local
+    /// store, so later prefetches do not ask the remote for that action. A
+    /// build that looks the action up still restores it. Without a filter, a
+    /// prefetch downloads each action.
+    #[must_use]
+    pub fn with_prefetch_filter(
+        mut self,
+        filter: impl Fn(&str, &[u8]) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.prefetch_filter = Some(Arc::new(filter));
         self
     }
 

@@ -1352,7 +1352,10 @@ pub(crate) fn guidance(kind: &str) -> &'static str {
             "The invocation uses an `@response-file`; mbx does not model response-file contents yet."
         }
         "unsupported-crate-type" => {
-            "This linked artifact type is outside mbx's current cacheability tier. Compilations that link nothing -- what `cargo check` and clippy run -- are cached whatever their crate type, and native test binaries and executables are cached where the linker can be identified. Dynamic libraries and proc macros still link normally."
+            "This linked artifact type is outside mbx's current cacheability tier. Compilations that link nothing -- what `cargo check` and clippy run -- are cached whatever their crate type. Where the linker can be identified, `cache_links` caches proc macros and build scripts, and `cache_executables` adds native test binaries and executables. A `staticlib`, a `dylib`, or a library with several crate types that include one of these or a `cdylib` is never cached. A native `cdylib` that is the only crate type is cached only on Linux, with `cache_links`."
+        }
+        "executables-not-cached" => {
+            "Expected while `cache_executables` is off: test binaries and executables are linked again in each checkout and stay out of the store. `mbx settings set cache_executables true` (or `MBX_CACHE_EXECUTABLES=1`) caches them."
         }
         "ambiguous-output-name" => {
             "This output is named like a library but is a program, so mbx cannot tell which permissions to restore it with."
@@ -1519,10 +1522,54 @@ mod tests {
             "unknown-flag",
             "unknown-codegen-option",
             "unmapped-absolute-path",
+            "executables-not-cached",
             "cc-standard-input",
         ] {
             assert_ne!(guidance(kind), generic, "{kind} has no guidance of its own");
         }
+    }
+
+    /// Two settings decide which links are cached, and one of them is off by
+    /// default, so the advice names both instead of promising a cached link.
+    #[test]
+    fn the_advice_for_a_crate_type_names_the_settings_of_the_cached_links() {
+        let advice = guidance("unsupported-crate-type");
+        for setting in ["`cache_links`", "`cache_executables`"] {
+            assert!(advice.contains(setting), "{advice}");
+        }
+    }
+
+    /// A reader must not look for a setting that does not exist, so the advice
+    /// names each crate type that is not cached, and where a `cdylib` is.
+    #[test]
+    fn the_advice_for_a_crate_type_names_the_types_that_stay_uncached() {
+        let advice = guidance("unsupported-crate-type");
+        for limit in [
+            "`staticlib`",
+            "`dylib`",
+            "`cdylib`",
+            "several crate types",
+            "only on Linux",
+        ] {
+            assert!(advice.contains(limit), "{limit}: {advice}");
+        }
+    }
+
+    /// The setting is the whole answer, so a replay has nothing to add to it.
+    #[test]
+    fn an_executable_kept_out_of_the_store_needs_the_setting_and_no_replay() {
+        let kind = mbx_cache_rustc::BypassReason::ExecutablesNotCached.kind();
+        for change in [
+            "mbx settings set cache_executables true",
+            "MBX_CACHE_EXECUTABLES=1",
+        ] {
+            assert!(guidance(kind).contains(change), "{}", guidance(kind));
+        }
+        let counts = BTreeMap::from([("hit", 7), (kind, 3)]);
+        assert_eq!(
+            bypass_hints(&counts, NAMES, |_| false),
+            Vec::<String>::new()
+        );
     }
 
     const NAMES: &[&str] = &["GCC_EXEC_PREFIX", "COMPILER_PATH"];

@@ -31,9 +31,10 @@ gains. If reuse stays low, see
 ## Why does a fully warm build still take time?
 
 Cargo still plans the build, mbx validates inputs and materializes outputs,
-and any unsupported actions run normally. mbx can restore eligible host
-binaries and tests on Linux, macOS, and Windows, but links with unmodeled
-inputs still run. See
+and any unsupported actions run normally. Links with unmodeled inputs still
+run. mbx can restore eligible host binaries and tests on Linux, macOS, and
+Windows, but only with
+[`cache_executables`](/limits#test-binaries-and-executables) on. See
 [Caching limits](/limits#native-linking-is-cached-only-where-the-linker-can-be-described).
 
 ## The cache stopped hitting after a Rust update. Is it broken?
@@ -159,6 +160,7 @@ then on; the environment variable turns it off for one command.
 | [managed target directories](/managed-targets#disable-managed-targets) | `mbx settings set target.views false` | `MBX_TARGET_VIEWS=0` |
 | [automatic collection](/managed-targets#collection); `mbx gc` still reclaims space on demand | `mbx settings set gc.auto false` | `MBX_GC_AUTO=0` |
 | [native link caching](/limits#native-linking-is-cached-only-where-the-linker-can-be-described) | environment only | `MBX_CACHE_LINKS=0` |
+| [caching of test binaries and executables](/limits#test-binaries-and-executables) | `mbx settings set cache_executables false` | `MBX_CACHE_EXECUTABLES=0` |
 | [learned incremental reuse](/incremental#learned-incremental-reuse) | `mbx settings set learned_incremental false` | `MBX_LEARNED_INCREMENTAL=0` |
 | [per-compilation event streams](/tui#recording) | `mbx settings set events false` | `MBX_EVENTS=0` |
 | [the savings line](/configuration#the-savings-line) | `mbx settings set savings off` | `MBX_SAVINGS=off` |

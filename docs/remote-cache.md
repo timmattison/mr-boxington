@@ -479,6 +479,11 @@ with different settings from the libraries they serve, are fetched once one of
 them is restored. Predictions recorded before mbx tracked these settings are
 all fetched together, and each is updated the next time a build restores it.
 
+While `cache_links` is on and `cache_executables` is off, a build does not look
+up [test binaries and executables](/limits#test-binaries-and-executables). mbx
+then does not download those that a different machine stored. This applies to the
+prefetch of a build and to `mbx prefetch`.
+
 After a build has published the action manifest for its lockfile, another
 machine can warm its own store from that manifest without running Cargo:
 

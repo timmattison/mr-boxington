@@ -613,6 +613,7 @@ fn cargo_with_settings_bypass_log_and_roots(
             cargo_jobs,
             settings.events_max_size,
             settings.retention.sweep_triggers(),
+            settings.looks_up_executables(),
         )
             .await
         {
@@ -757,6 +758,10 @@ fn cargo_with_settings_bypass_log_and_roots(
         environment.insert(
             session::CACHE_LINKS_ENV.into(),
             if cache_links { "1" } else { "0" }.into(),
+        );
+        environment.insert(
+            session::CACHE_EXECUTABLES_ENV.into(),
+            if settings.cache_executables { "1" } else { "0" }.into(),
         );
         environment.insert(
             session::AR_DETERMINISM_ENV.into(),

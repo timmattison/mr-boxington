@@ -317,6 +317,18 @@ fn compile_cached(
     // refuse is left as is, since parsing fails on it below anyway.
     let expanded = RustcInvocation::expand_arguments(arguments);
     let scanned = expanded.as_deref().unwrap_or(arguments);
+    // Asked before the invocation is parsed or its linker is identified. The
+    // answer is about the kind of unit, so it is the reason to report even for
+    // a link that mbx could not describe.
+    if cache_native_links
+        && !session::cache_executables_requested()
+        && links_an_executable(
+            scanned,
+            &session::crate_name_argument(scanned).unwrap_or_default(),
+        )
+    {
+        return Err(BypassReason::ExecutablesNotCached.into());
+    }
     // A platform without native-link action caching still needs to observe a
     // build-script executable so execution caching can key it by its exact
     // bytes. Parsing it is safe: the linked output itself is not published.
@@ -3254,9 +3266,10 @@ fn compiles_a_program(arguments: &[OsString]) -> bool {
     session::compiles_only_a_binary(arguments)
         || arguments.iter().any(|argument| argument == "--test")
         || (!names_crate_type
-            && arguments
-                .windows(2)
-                .any(|pair| pair[0] == "--cfg" && pair[1] == "test"))
+            && (arguments.iter().any(|argument| argument == "--cfg=test")
+                || arguments
+                    .windows(2)
+                    .any(|pair| pair[0] == "--cfg" && pair[1] == "test")))
 }
 
 /// The files a compilation read, by its dep-info, or `None` without a readable
@@ -3340,6 +3353,32 @@ fn discard_hiding_state(directory: &Path) {
             "incremental state that may hide a changed file was kept: {error:#}"
         ));
     }
+}
+
+/// Whether a compilation in Cargo's own `OUT_DIR` can start from the state in
+/// `directory`, once state made from other generated files is gone.
+///
+/// A file that only an assembler reads has the same path before and after the
+/// build script writes it again, and it may be a dependency's macro that names
+/// it, so nothing about the crate itself says that its state hides the change.
+/// A tree that cannot be described may have changed too.
+fn state_fits_out_dir(directory: &Path) -> bool {
+    let kept = (|| {
+        let tree = match std::env::var_os("OUT_DIR") {
+            None => None,
+            Some(out_dir) => match crate::out_dir::content_digest(Path::new(&out_dir))? {
+                None => return Ok(false),
+                tree => tree,
+            },
+        };
+        incremental::keep_only_state_of(directory, tree.as_ref()).map(|()| true)
+    })();
+    kept.unwrap_or_else(|error: eyre::Report| {
+        session::report_shim_debug(&format!(
+            "compiling without incremental state, which may be from another OUT_DIR: {error:#}"
+        ));
+        false
+    })
 }
 
 /// [`discard_hiding_state`] of a unit that was refused without a
@@ -3850,15 +3889,27 @@ pub(crate) enum Bypass {
     /// SDK, an unportable link option, or an unmodeled link argument or
     /// native library.
     LinkOnly,
+    /// `cache_executables` keeps this test binary or executable out of the
+    /// store.
+    Executable,
     /// Anything else, such as a `staticlib` crate type.
     Other,
+}
+
+impl Bypass {
+    /// Why the compilation had no lookup, for its event row. The other
+    /// bypasses say so in the bypass reason alone.
+    pub(crate) fn skip_reason(self) -> Option<&'static str> {
+        (self == Self::Executable).then(|| BypassReason::ExecutablesNotCached.kind())
+    }
 }
 
 /// The incremental flag for a workspace unit that mbx cannot cache.
 ///
 /// A `staticlib`, `cdylib`, or `dylib` bypasses the cache before any learned
 /// plan exists, and so does any unit whose native link cannot be described,
-/// such as a test binary linked against an SDK mbx cannot identify. mbx has
+/// such as a test binary linked against an SDK mbx cannot identify, and any
+/// executable that `cache_executables` keeps out of the store. mbx has
 /// already told Cargo not to compile incrementally, so such a crate would
 /// otherwise recompile from scratch on every edit. It
 /// never restores from the store, so settled sources have nothing to lose by
@@ -3897,11 +3948,11 @@ pub(crate) fn bypassed_library_incremental_flag(
 }
 
 /// Whether a bypassed unit is one private incremental state is kept for:
-/// an uncacheable library, or any unit but a build script whose link alone
-/// kept it out of the cache.
+/// an uncacheable library, or any unit but a build script whose link alone, or
+/// whose kind alone, kept it out of the cache.
 fn bypassed_unit_keeps_incremental_state(arguments: &[OsString], bypass: Bypass) -> bool {
     session::compiles_an_uncacheable_library(arguments)
-        || (bypass == Bypass::LinkOnly
+        || (matches!(bypass, Bypass::LinkOnly | Bypass::Executable)
             && session::crate_name_argument(arguments).is_some_and(|name| {
                 !(session::is_cargo_build_script(&name)
                     && session::compiles_only_a_binary(arguments))
@@ -3963,7 +4014,9 @@ pub(crate) fn bypassed_library_incremental(
         discard_hiding_state(&directory);
         return None;
     }
-    if incremental_state_exceeds_backstop(&directory, session::incremental_budget()) {
+    if incremental_state_exceeds_backstop(&directory, session::incremental_budget())
+        || !state_fits_out_dir(&directory)
+    {
         return None;
     }
     Some((directory, state))
@@ -4647,6 +4700,43 @@ pub(crate) fn compiler_unit_kind(
     } else {
         None
     }
+}
+
+/// Whether rustc links a test binary or an executable, which is what
+/// `cache_executables` is about: a test harness, a program, an example, or a
+/// benchmark. A proc macro and a build script are not among them, and neither
+/// is a compilation that links nothing, such as a `cargo check`.
+///
+/// Decided from the arguments alone, so that it gives one answer for a live
+/// compilation and for one the store describes.
+pub(crate) fn links_an_executable(arguments: &[OsString], crate_name: &str) -> bool {
+    !session::is_compiler_query(arguments)
+        && session::emits_link(arguments)
+        && match compiler_unit_kind(arguments, crate_name).as_deref() {
+            Some("bin" | "test") => true,
+            Some(_) => false,
+            // Cargo names no crate type for a target with `harness = false`.
+            None => compiles_a_program(arguments),
+        }
+}
+
+/// Whether an action descriptor that the store holds is for a test binary or
+/// an executable, by [`links_an_executable`]. A descriptor that does not parse
+/// as one of rustc is for neither.
+pub(crate) fn describes_an_executable(descriptor: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Described {
+        kind: String,
+        arguments: Vec<String>,
+    }
+    serde_json::from_slice::<Described>(descriptor).is_ok_and(|described| {
+        let arguments: Vec<OsString> = described.arguments.into_iter().map(Into::into).collect();
+        described.kind == "rustc"
+            && links_an_executable(
+                &arguments,
+                &session::crate_name_argument(&arguments).unwrap_or_default(),
+            )
+    })
 }
 
 /// A record this version cannot read is treated as no record: the cost is one

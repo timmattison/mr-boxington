@@ -2551,6 +2551,93 @@ fn a_link_bypass_keeps_state_for_any_unit_but_a_build_script() {
     ));
 }
 
+/// The unit's own crate is what an edit compiles again, so an executable that a
+/// setting keeps out of the store has state as one that is stored has.
+#[test]
+fn an_executable_kept_out_of_the_store_keeps_state() {
+    for arguments in [
+        ["--test", "--crate-name=rind"],
+        ["--crate-type=bin", "--crate-name=tool"],
+    ] {
+        let arguments = arguments.map(OsString::from);
+        assert!(
+            bypassed_unit_keeps_incremental_state(&arguments, Bypass::Executable),
+            "{arguments:?}"
+        );
+    }
+}
+
+/// Only the units that `cache_executables` is about, and only when rustc links.
+#[test]
+fn an_executable_is_a_linked_program_or_test() {
+    let links = |name: &str, arguments: &[&str]| {
+        let arguments: Vec<_> = arguments.iter().map(OsString::from).collect();
+        links_an_executable(&arguments, name)
+    };
+    for (name, arguments) in [
+        // A program or an example, with each spelling of the flags.
+        ("app", &["--crate-type", "bin", "--emit=dep-info,link"][..]),
+        (
+            "app",
+            &["--crate-type=bin", "--emit", "dep-info,link=/out/app"],
+        ),
+        // rustc links when nothing says what to write.
+        ("app", &["--crate-type=bin"]),
+        // The harness of a program, of a library, and of a proc macro.
+        ("app", &["--test", "--emit=dep-info,link"]),
+        (
+            "app",
+            &["--crate-type=lib", "--test", "--emit=dep-info,link"],
+        ),
+        (
+            "derive",
+            &["--crate-type=proc-macro", "--test", "--emit=dep-info,link"],
+        ),
+        // A program whose name only looks like that of a build script.
+        ("build_scripts", &["--crate-type=bin", "--emit=link"]),
+        // `harness = false`: Cargo names no crate type.
+        ("plain", &["--cfg", "test", "--emit=dep-info,link"]),
+        ("plain", &["--cfg=test", "--emit=dep-info,link"]),
+    ] {
+        assert!(links(name, arguments), "{name}: {arguments:?}");
+    }
+    for (name, arguments) in [
+        (
+            "app",
+            &["--crate-type=lib", "--emit=dep-info,metadata,link"][..],
+        ),
+        ("app", &["--crate-type=rlib", "--emit=link"]),
+        // An example that is a library.
+        (
+            "shared",
+            &[
+                "examples/shared.rs",
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata,link",
+            ],
+        ),
+        (
+            "derive",
+            &["--crate-type=proc-macro", "--emit=dep-info,link"],
+        ),
+        (
+            "build_script_build",
+            &["--crate-type=bin", "--emit=dep-info,link"],
+        ),
+        ("app", &["--crate-type=cdylib", "--emit=dep-info,link"]),
+        // `cargo check` and Clippy.
+        ("app", &["--crate-type=bin", "--emit=dep-info,metadata"]),
+        ("app", &["--test", "--emit=dep-info,metadata"]),
+        ("plain", &["--cfg", "test", "--emit=dep-info,metadata"]),
+        ("plain", &["--cfg=test", "--emit=dep-info,metadata"]),
+        // Cargo asks what a program is called and compiles none.
+        ("___", &["--crate-type=bin", "--print=file-names"]),
+    ] {
+        assert!(!links(name, arguments), "{name}: {arguments:?}");
+    }
+}
+
 /// A quote in a root is escaped in JSON diagnostics; it must still normalize to
 /// the placeholder, and restore as the receiving checkout's escaped spelling.
 #[test]
@@ -3950,4 +4037,46 @@ fn an_artifact_is_heard_only_when_its_notification_was_sent() {
     // Another attempt printed what was heard.
     assert!(!Heard::Lines(b"warning: unused".to_vec()).an_artifact(notification));
     assert!(Heard::Lines(notification.to_vec()).an_artifact(b"warning: unused"));
+}
+
+/// The descriptor spells each flag and its value as one argument.
+#[test]
+fn a_descriptor_of_a_program_or_test_describes_an_executable() {
+    let describes = |kind: &str, name: &str, arguments: &[&str]| {
+        let mut all = vec![format!("--crate-name={name}")];
+        all.extend(arguments.iter().map(|argument| argument.to_string()));
+        let descriptor = serde_json::json!({ "kind": kind, "arguments": all });
+        describes_an_executable(&serde_json::to_vec(&descriptor).unwrap())
+    };
+    for arguments in [
+        &["--crate-type=bin", "--emit=dep-info,link"][..],
+        &["--test", "--emit=dep-info,link"],
+        &["--cfg=test", "--emit=dep-info,link"],
+    ] {
+        assert!(describes("rustc", "app", arguments), "{arguments:?}");
+    }
+    for (kind, name, arguments) in [
+        (
+            "rustc",
+            "app",
+            &["--crate-type=lib", "--emit=dep-info,link"][..],
+        ),
+        (
+            "rustc",
+            "derive",
+            &["--crate-type=proc-macro", "--emit=dep-info,link"],
+        ),
+        (
+            "rustc",
+            "build_script_build",
+            &["--crate-type=bin", "--emit=dep-info,link"],
+        ),
+        ("cc", "app", &["--crate-type=bin", "--emit=dep-info,link"]),
+    ] {
+        assert!(
+            !describes(kind, name, arguments),
+            "{kind} {name}: {arguments:?}"
+        );
+    }
+    assert!(!describes_an_executable(b"--test"));
 }

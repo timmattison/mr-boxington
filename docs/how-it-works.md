@@ -367,14 +367,16 @@ A compilation that links nothing is cached whatever its crate type:
 `cargo check` and `cargo clippy` compile every binary and test target that
 way. mbx caches a native link only when it can describe the linker:
 
-- host binaries, tests, and proc macros on Linux, macOS, and Windows, and host
-  `cdylib`s on Linux, with the resolved linker, startup objects, C runtime,
-  and SDK in the key
+- host proc macros, build scripts, binaries, and tests on Linux, macOS, and
+  Windows, and host `cdylib`s on Linux, with the resolved linker, startup
+  objects, C runtime, and SDK in the key
 - a fixed allowlist of built-in WebAssembly targets whose default linker and
   system inputs ship with rustc
 
-Everything else (other native libraries, custom linkers, and unrecognized
-toolchains) links as it always did; see
+Binaries and tests also need
+[`cache_executables`](/limits#test-binaries-and-executables) on. Everything else
+(other native libraries, custom linkers, and unrecognized toolchains) links as
+it always did; see
 [Caching limits](/limits#native-linking-is-cached-only-where-the-linker-can-be-described).
 
 A library compilation that names a native library is cached. It runs no

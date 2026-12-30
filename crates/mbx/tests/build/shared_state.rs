@@ -1005,6 +1005,9 @@ fn shared_incremental_any_path_reuses_a_programs_objects_in_another_checkout() {
         SHARED[0],
         SHARED[1],
         ("MBX_SHARED_INCREMENTAL_ANY_PATH", "1"),
+        // Without debug info, rustc does not hash where a dependency is, and a
+        // Cargo configuration on this machine may turn debug info off.
+        ("CARGO_PROFILE_DEV_DEBUG", "2"),
     ];
     let write = |project: &Path| {
         write_shared_project(project);
@@ -1725,14 +1728,14 @@ fn verification_turns_shared_incremental_off() {
 
 /// Enough of an S3 bucket on loopback for mbx's remote cache: objects read
 /// with GET and written with PUT, honoring the conditional write headers.
-struct Bucket {
+pub(super) struct Bucket {
     endpoint: String,
     objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     writes: Arc<AtomicUsize>,
 }
 
 impl Bucket {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address: SocketAddr = listener.local_addr().unwrap();
         let objects = Arc::new(Mutex::new(BTreeMap::new()));
@@ -1752,7 +1755,7 @@ impl Bucket {
     }
 
     /// Settings reaching this bucket in `mode`, with `extra` on top.
-    fn settings<'a>(
+    pub(super) fn settings<'a>(
         &'a self,
         mode: &'a str,
         extra: &[(&'a str, &'a str)],

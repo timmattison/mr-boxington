@@ -135,6 +135,10 @@ waiting.
 
 ## Debug a binary restored from another checkout
 
+mbx restores a program only with
+[`cache_executables`](/limits#test-binaries-and-executables) on. The dependencies
+in the program can come from another checkout with either value.
+
 Restored artifacts behave the same, but are not guaranteed to contain the same
 bytes as a local compilation. In particular, debug information can contain the
 absolute source path of the checkout that populated the cache. A debugger may
@@ -142,17 +146,17 @@ therefore open an old worktree path or fail to bind a breakpoint even though
 the program itself is correct.
 
 To link the program locally while still restoring dependency compilations from
-the cache, build into a separate target directory with native-link caching
-disabled:
+the cache, build into a separate target directory with the caching of
+executables disabled:
 
 ```sh
-CARGO_TARGET_DIR=target/debugger MBX_CACHE_LINKS=0 \
+CARGO_TARGET_DIR=target/debugger MBX_CACHE_EXECUTABLES=0 \
   cargo build --bin my-program
 ```
 
 Point the debugger at `target/debugger/debug/my-program`. The separate target
 directory makes Cargo run a new build without disturbing the normal one, and
-disabling link caching makes the program itself local. This is
+the setting makes the program itself local. This is
 usually enough to debug application code.
 
 If source paths inside every dependency must also belong to the current

@@ -151,6 +151,9 @@ pub(crate) const INCREMENTAL_ROOT_ENV: &str = "MBX_INCREMENTAL_ROOT";
 pub(crate) const MANAGED_TARGET_LINKERS_ENV: &str = "MBX_MANAGED_TARGET_LINKERS";
 pub(crate) const MANAGED_LINKER_ENV: &str = "MBX_MANAGED_LINKER";
 pub const CACHE_LINKS_ENV: &str = "MBX_CACHE_LINKS";
+/// `1` when test binaries and executables may be cached; see
+/// [`cache_executables_requested`].
+pub(crate) const CACHE_EXECUTABLES_ENV: &str = "MBX_CACHE_EXECUTABLES";
 /// Group completed builds for one later cache export, used by CI actions.
 pub const CACHE_EXPORT_GROUP_ENV: &str = "MBX_CACHE_EXPORT_GROUP";
 pub(crate) const WORKSPACE_ROOT_ENV: &str = "MBX_WORKSPACE_ROOT";
@@ -379,6 +382,7 @@ impl CacheSession {
             session_dir,
             config,
             Some(crate::config::DEFAULT_EVENTS_MAX_SIZE),
+            crate::config::DEFAULT_CACHE_EXECUTABLES,
         )
         .await
     }
@@ -392,6 +396,7 @@ impl CacheSession {
         session_dir: &Path,
         config: &Config,
         events_max_size: Option<u64>,
+        prefetch_executables: bool,
     ) -> Result<Self> {
         Self::start_with_jobs(
             session_dir,
@@ -399,6 +404,7 @@ impl CacheSession {
             None,
             events_max_size,
             SweepTriggers::default(),
+            prefetch_executables,
         )
         .await
     }
@@ -410,19 +416,30 @@ impl CacheSession {
         events_max_size: Option<u64>,
         sweep_triggers: SweepTriggers,
     ) -> Result<Self> {
-        Self::start_with_jobs(session_dir, config, None, events_max_size, sweep_triggers).await
+        Self::start_with_jobs(
+            session_dir,
+            config,
+            None,
+            events_max_size,
+            sweep_triggers,
+            crate::config::DEFAULT_CACHE_EXECUTABLES,
+        )
+        .await
     }
 
     /// Start a session whose Cargo jobserver limits compiler concurrency.
     ///
     /// `events_max_size` bounds the row-level history the build records;
     /// `None` records all of it. The counters it reports are unaffected.
+    /// `prefetch_executables` tells whether a prefetch downloads test binaries
+    /// and executables, which is of use only to a build that looks them up.
     pub(crate) async fn start_with_jobs(
         session_dir: &Path,
         config: &Config,
         cargo_jobs: Option<u64>,
         events_max_size: Option<u64>,
         sweep_triggers: SweepTriggers,
+        prefetch_executables: bool,
     ) -> Result<Self> {
         let session_shims = install_session_shims(session_dir, &config.shims_dir)?;
         let (shim, rustdoc_shim) = (session_shims.rustc, session_shims.rustdoc);
@@ -467,6 +484,15 @@ impl CacheSession {
         let agent = match &events {
             Some(events) => agent.with_observer(Arc::new(events.clone())),
             None => agent,
+        };
+        // A manifest keeps the predictions of clients that cached executables,
+        // so the prefetch decides by what each action is.
+        let agent = if prefetch_executables {
+            agent
+        } else {
+            agent.with_prefetch_filter(|adapter, descriptor| {
+                adapter != "rustc" || !crate::rustc::describes_an_executable(descriptor)
+            })
         };
         // A shim that needs the build's predictions is the one that waits for
         // the manifest; the probes cargo runs first only report bypasses.
@@ -2233,11 +2259,7 @@ pub fn run_rustc_shim() -> ExitCode {
             Ok(exit_code) => return exit_code,
             Err(error) => {
                 record_bypass(&error);
-                bypassed = Some(if bypassed_only_for_its_link(&error) {
-                    crate::rustc::Bypass::LinkOnly
-                } else {
-                    crate::rustc::Bypass::Other
-                });
+                bypassed = Some(classify_bypass(&error));
             }
         }
     }
@@ -2467,7 +2489,7 @@ fn is_blaze_wrapper(stem: Option<&str>) -> bool {
 }
 
 /// Whether an invocation asks the compiler something instead of compiling.
-fn is_compiler_query(described: &[OsString]) -> bool {
+pub(crate) fn is_compiler_query(described: &[OsString]) -> bool {
     described.iter().any(|argument| {
         argument == "-"
             || argument
@@ -2692,8 +2714,14 @@ fn run_transparent_rustc(
                     incremental_state,
                     crate_name.as_deref(),
                     described,
+                    bypassed.and_then(crate::rustc::Bypass::skip_reason),
                     duration_ns(started.elapsed()),
                 );
+                // This link wrote as much to the target directory as a cached
+                // one, which looks at the disk as well.
+                if bypassed == Some(crate::rustc::Bypass::Executable) {
+                    check_disk_after_compile();
+                }
                 if state_kept && status.success() {
                     return ExitCode::FAILURE;
                 }
@@ -2758,8 +2786,14 @@ fn run_transparent_rustc(
                     incremental_state,
                     crate_name.as_deref(),
                     described,
+                    bypassed.and_then(crate::rustc::Bypass::skip_reason),
                     duration_ns(started.elapsed()),
                 );
+                // This link wrote as much to the target directory as a cached
+                // one, which looks at the disk as well.
+                if bypassed == Some(crate::rustc::Bypass::Executable) {
+                    check_disk_after_compile();
+                }
                 if state_kept && status.success() {
                     exit_code = 1;
                 }
@@ -2778,14 +2812,16 @@ fn run_transparent_rustc(
     }
 }
 
-/// Record a compilation the transparent wrapper ran without the cache, and
-/// whether mbx gave it private incremental state and where that came from.
+/// Record a compilation the transparent wrapper ran without the cache, whether
+/// mbx gave it private incremental state and where that came from, and why it
+/// had no lookup where a setting decided that.
 /// Both platforms report it the same way, so their session rows match.
 fn record_transparent_compilation(
     incremental: bool,
     incremental_state: Option<mbx_cache_core::IncrementalState>,
     crate_name: Option<&str>,
     arguments: &[OsString],
+    skip_reason: Option<&'static str>,
     duration_ns: u64,
 ) {
     record_compiler_invocation_with_metadata(
@@ -2800,6 +2836,7 @@ fn record_transparent_compilation(
         Some(mbx_cache_core::CompileMetadata {
             unit_kind: crate_name
                 .and_then(|name| crate::rustc::compiler_unit_kind(arguments, name)),
+            skip_reason: skip_reason.map(str::to_string),
             incremental_state,
             ..Default::default()
         }),
@@ -2833,10 +2870,8 @@ fn object_snapshot_for_transparent_compile(
 /// binary and test targets with `--emit=metadata`, and charging a check the
 /// link weight would make the cheapest stage the heaviest thing queued.
 fn links_natively(arguments: &[OsString]) -> bool {
+    let emits_link = emits_link(arguments);
     let mut produces_program = false;
-    // No `--emit` at all is rustc's default, which is `link`. Cargo always
-    // passes one; something driving rustc by hand may not.
-    let mut emits_link = true;
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
         let Some(argument) = argument.to_str() else {
@@ -2861,19 +2896,39 @@ fn links_natively(arguments: &[OsString]) -> bool {
         }) {
             produces_program = true;
         }
+    }
+    produces_program && emits_link
+}
+
+/// Whether rustc is asked for the linked output, whatever its crate type.
+///
+/// rustc takes every `--emit` it is given together. No `--emit` at all is its
+/// default, which is `link`: Cargo always passes one, but something driving
+/// rustc by hand may not.
+pub(crate) fn emits_link(arguments: &[OsString]) -> bool {
+    let mut names_an_output = false;
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
         let emits = if argument == "--emit" {
             arguments.next().and_then(|emits| emits.to_str())
         } else {
-            argument.strip_prefix("--emit=")
+            argument
+                .to_str()
+                .and_then(|argument| argument.strip_prefix("--emit="))
         };
-        if let Some(emits) = emits {
-            // Each kind may carry a path of its own, as `link=/some/where`.
-            emits_link = emits
-                .split(',')
-                .any(|emit| emit.split('=').next() == Some("link"));
+        let Some(emits) = emits else {
+            continue;
+        };
+        names_an_output = true;
+        // Each kind may carry a path of its own, as `link=/some/where`.
+        if emits
+            .split(',')
+            .any(|emit| emit.split('=').next() == Some("link"))
+        {
+            return true;
         }
     }
-    produces_program && emits_link
+    !names_an_output
 }
 
 pub(crate) fn crate_name_argument(arguments: &[OsString]) -> Option<String> {
@@ -3057,6 +3112,19 @@ pub(crate) fn cache_links_requested() -> bool {
         && std::env::var_os(CACHE_LINKS_ENV).is_none_or(|value| !value.is_empty() && value != "0")
 }
 
+/// Whether the shim may cache a test binary or an executable. Proc macros and
+/// build scripts are linked too, but only [`cache_links_requested`] is about
+/// those.
+///
+/// A session always states the answer. A shim that runs outside one takes the
+/// declared default, because it never loads the configuration.
+pub(crate) fn cache_executables_requested() -> bool {
+    std::env::var_os(CACHE_EXECUTABLES_ENV)
+        .map_or(crate::config::DEFAULT_CACHE_EXECUTABLES, |value| {
+            !value.is_empty() && value != "0"
+        })
+}
+
 /// Whether a restore may hard link the store's object into the target
 /// directory when the filesystem cannot clone it. Read the same way as verify
 /// mode, except that an absent value means yes: a shim started outside a
@@ -3183,6 +3251,20 @@ fn bypassed_only_for_its_link(error: &eyre::Report) -> bool {
     )
 }
 
+/// What a bypass means for the compilation that now runs without the cache.
+fn classify_bypass(error: &eyre::Report) -> crate::rustc::Bypass {
+    if matches!(
+        error.downcast_ref(),
+        Some(mbx_cache_rustc::BypassReason::ExecutablesNotCached)
+    ) {
+        crate::rustc::Bypass::Executable
+    } else if bypassed_only_for_its_link(error) {
+        crate::rustc::Bypass::LinkOnly
+    } else {
+        crate::rustc::Bypass::Other
+    }
+}
+
 fn record_bypass(error: &eyre::Report) {
     let reason = error.downcast_ref::<mbx_cache_rustc::BypassReason>();
     let kind = reason.map_or("other", mbx_cache_rustc::BypassReason::kind);
@@ -3306,6 +3388,7 @@ fn expected_rustc_bypass(reason: Option<&mbx_cache_rustc::BypassReason>) -> bool
                 | UnsupportedEmit(_)
                 | NoCacheableOutput
                 | NoDepInfo
+                | ExecutablesNotCached
                 | NativeLibrary(_)
                 | MissingNativeLibrary(_)
                 | CustomTargetNativeLibrary(_)

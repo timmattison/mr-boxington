@@ -1966,6 +1966,58 @@ fn recognizes_the_bypassed_invocations_that_run_a_linker() {
     }
 }
 
+/// rustc takes every `--emit` it is given together, so one of them decides
+/// nothing alone.
+#[test]
+fn a_link_is_asked_for_by_any_emit_and_by_none() {
+    for (arguments, links) in [
+        (&[][..], true),
+        (&["--emit=link"], true),
+        (&["--emit=metadata"], false),
+        (&["--emit=dep-info,metadata,link"], true),
+        (&["--emit=link", "--emit=dep-info"], true),
+        (&["--emit", "dep-info", "--emit=link=/out/app"], true),
+        (&["--emit", "dep-info", "--emit", "metadata"], false),
+        // A path is not a kind.
+        (&["--emit=metadata=/out/link"], false),
+    ] {
+        let arguments: Vec<OsString> = arguments.iter().map(OsString::from).collect();
+        assert_eq!(emits_link(&arguments), links, "{arguments:?}");
+    }
+}
+
+/// Which kind of bypass a reason is decides whether the unit keeps state and
+/// what its row says about the lookup.
+#[test]
+fn a_bypass_is_classified_by_its_reason() {
+    use crate::rustc::Bypass;
+    use mbx_cache_rustc::BypassReason;
+
+    let executables = "executables-not-cached";
+    for (reason, bypass, skip_reason) in [
+        (
+            BypassReason::ExecutablesNotCached,
+            Bypass::Executable,
+            Some(executables),
+        ),
+        (
+            BypassReason::UnportableNativeLink("rpath=yes".into()),
+            Bypass::LinkOnly,
+            None,
+        ),
+        (
+            BypassReason::UnsupportedCrateType("staticlib".into()),
+            Bypass::Other,
+            None,
+        ),
+    ] {
+        let classified = classify_bypass(&reason.into());
+        assert_eq!(classified, bypass);
+        assert_eq!(classified.skip_reason(), skip_reason);
+    }
+    assert_eq!(classify_bypass(&eyre::eyre!("unknown")), Bypass::Other);
+}
+
 #[test]
 fn managed_linkers_are_added_only_to_native_links() {
     let mut link = vec!["--crate-type=bin".into(), "--emit=link".into()];
@@ -2839,6 +2891,10 @@ fn json_target_linkers_match_equivalent_paths() {
 fn routine_bypasses_are_debug_but_failed_cache_paths_are_warnings() {
     assert!(super::expected_rustc_bypass(Some(
         &mbx_cache_rustc::BypassReason::CompilerQuery
+    )));
+    // A setting asked for this one, so no build has to warn about it.
+    assert!(super::expected_rustc_bypass(Some(
+        &mbx_cache_rustc::BypassReason::ExecutablesNotCached
     )));
     assert!(super::expected_rustc_bypass(Some(
         &mbx_cache_rustc::BypassReason::BuildScriptInputOverlapsOutputs(".".into())
