@@ -290,8 +290,8 @@ objects, and system libraries that rustc's
 
 WebAssembly needs no description of the host. A binary, test, or `cdylib` for
 one of these built-in targets uses its compiler-bundled self-contained linker,
-so mbx can cache it on every platform. A binary or a test also needs
-[`cache_executables`](#test-binaries-and-executables):
+so mbx can cache it on every platform. While `cache_links` is on, a binary or a
+test also needs [`cache_executables`](#test-binaries-and-executables):
 
 - `wasm32-unknown-unknown`
 - `wasm32-wasip1` and `wasm32-wasip1-threads`
@@ -365,7 +365,11 @@ mbx settings set cache_executables true
   `cache_links`.
 - A compilation that links nothing is not affected, so `cargo check` and Clippy
   can restore a program or a test as before.
-- The setting has an effect only while `cache_links` is on.
+- The setting has an effect only while `cache_links` is on. With `cache_links`
+  off, no native link is cached, but a program or a test for a
+  [built-in WebAssembly target](#webassembly-links) is stored with either value
+  of `cache_executables`. To keep those out of the store too, leave
+  `cache_links` on.
 - An executable that an earlier build stored stays in the store until
   `mbx gc` evicts it.
 

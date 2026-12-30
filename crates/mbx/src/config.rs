@@ -560,11 +560,12 @@ pub(crate) struct RawConfig {
     /// On Linux, `cdylib`s are cached too. Only links for the host qualify: a
     /// binary, test, or `cdylib` built with an explicit `--target`, including
     /// one set by `build.target`, still links normally even when it names the
-    /// host triple. The built-in WebAssembly targets are cached regardless of
-    /// this setting. On macOS this also passes ld64 `-oso_prefix` so a
-    /// debug-info link's debug map stops naming this checkout, which is what
-    /// lets the link cache. Supported on Linux, macOS, and Windows; a link mbx
-    /// cannot describe exactly still links normally.
+    /// host triple. The built-in WebAssembly targets do not need this setting,
+    /// but while it is on, their programs and tests need `cache_executables`
+    /// too. On macOS this also passes ld64 `-oso_prefix` so a debug-info link's
+    /// debug map stops naming this checkout, which is what lets the link cache.
+    /// Supported on Linux, macOS, and Windows; a link mbx cannot describe
+    /// exactly still links normally.
     #[usage(
         key = "cache_links",
         env = "MBX_CACHE_LINKS",
@@ -582,8 +583,9 @@ pub(crate) struct RawConfig {
     /// not affected: they obey only `cache_links`. Compilations that link
     /// nothing, which is what `cargo check` and Clippy run, stay cached.
     ///
-    /// This setting has an effect only while `cache_links` is on. It covers a
-    /// WebAssembly program too.
+    /// This setting has an effect only while `cache_links` is on. It then covers
+    /// a WebAssembly program or test too. With `cache_links` off, mbx stores a
+    /// WebAssembly program or test with either value of this setting.
     #[usage(
         key = "cache_executables",
         env = "MBX_CACHE_EXECUTABLES",
