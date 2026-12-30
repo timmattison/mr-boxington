@@ -85,3 +85,370 @@ fn the_configuration_file_holds_the_setting_and_the_environment_wins() {
         );
     }
 }
+
+/// The bypass kind and the skip reason of a unit the setting keeps out.
+const REASON: &str = "executables-not-cached";
+
+/// The crates of the fixture that Cargo links as executables, by the names of
+/// their files: a program, an example, a benchmark without a harness, an
+/// integration test, and the harness of the library.
+const EXECUTABLES: [&str; 5] = ["program", "sample", "speed", "integration", "fixture"];
+
+/// A package with one unit of each linked kind: a library with a proc macro and
+/// a build script, a program, an example, an integration test, and a benchmark
+/// for which Cargo names no crate type.
+fn write_every_kind(directory: &Path) {
+    let write = |path: &str, contents: &str| {
+        let path = directory.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    };
+    // Without debug info, mbx has no debug map to change on macOS after a link,
+    // so an executable and its object in the store have the same bytes.
+    write(
+        "Cargo.toml",
+        r#"[package]
+name = "fixture"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+answer = { path = "answer" }
+
+[[bin]]
+name = "program"
+path = "src/main.rs"
+
+[[bench]]
+name = "speed"
+harness = false
+
+[profile.dev]
+debug = false
+"#,
+    );
+    write(
+        "answer/Cargo.toml",
+        "[package]\nname = \"answer\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+    );
+    write(
+        "answer/src/lib.rs",
+        "#[proc_macro]\npub fn answer(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    \"42\".parse().unwrap()\n}\n",
+    );
+    write(
+        "build.rs",
+        "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }\n",
+    );
+    write(
+        "src/lib.rs",
+        "pub fn answer() -> u32 { answer::answer!() }\n\n#[test]\nfn is_known() { assert_eq!(answer(), 42); }\n",
+    );
+    let prints = "fn main() { println!(\"{}\", fixture::answer()); }\n";
+    write("src/main.rs", prints);
+    write("examples/sample.rs", prints);
+    write("benches/speed.rs", prints);
+    write(
+        "tests/integration.rs",
+        "#[test]\nfn is_known() { assert_eq!(fixture::answer(), 42); }\n",
+    );
+    generate_lockfile(directory);
+}
+
+/// What the cache did with one unit of the fixture.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Unit {
+    krate: String,
+    kind: Option<String>,
+    outcome: String,
+    bypass: Option<String>,
+    skip_reason: Option<String>,
+}
+
+impl Unit {
+    /// Whether Cargo links the unit as a program, a test, or a benchmark. It
+    /// names no crate type for a benchmark without a harness, so that unit has
+    /// no kind.
+    fn is_executable(&self) -> bool {
+        matches!(self.kind.as_deref(), Some("bin" | "test"))
+            || (self.kind.is_none() && self.krate == "speed")
+    }
+}
+
+/// Every unit of the latest session in `store`, sorted.
+fn latest_units(store: &Path) -> Vec<Unit> {
+    let mut streams = find_files(&store.join("actions/sessions/v1"), |path| {
+        path.extension()
+            .is_some_and(|extension| extension == "jsonl")
+    });
+    streams.sort();
+    let text = |value: &serde_json::Value| value.as_str().map(str::to_string);
+    let mut units: Vec<Unit> =
+        std::fs::read_to_string(streams.pop().expect("a build should record a session"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| event["type"] == "action")
+            .filter_map(|event| {
+                Some(Unit {
+                    // `___` is the name in Cargo's own questions to rustc.
+                    krate: text(&event["crate_name"]).filter(|name| name != "___")?,
+                    kind: text(&event["unit_kind"]),
+                    outcome: text(&event["outcome"]["kind"])?,
+                    bypass: text(&event["outcome"]["reason"]),
+                    skip_reason: text(&event["skip_reason"]),
+                })
+            })
+            .collect();
+    units.sort();
+    units
+}
+
+/// The executables that a build of every target left in `project`. Cargo gives
+/// some of them two names, and both are here.
+fn linked_executables(project: &Path) -> Vec<PathBuf> {
+    let found = find_files(&project.join("target/debug"), |path| {
+        let bookkeeping = path
+            .components()
+            .any(|part| part.as_os_str() == ".fingerprint" || part.as_os_str() == "incremental");
+        let extension = path.extension().unwrap_or_default();
+        !bookkeeping
+            && extension == std::env::consts::EXE_EXTENSION
+            && path.file_stem().is_some_and(|stem| {
+                let stem = stem.to_string_lossy();
+                EXECUTABLES
+                    .iter()
+                    .any(|name| stem == *name || stem.starts_with(&format!("{name}-")))
+            })
+    });
+    for name in EXECUTABLES {
+        assert!(
+            found
+                .iter()
+                .any(|path| file_name_is(path, |file| file.starts_with(name))),
+            "the build should link {name}: {found:#?}"
+        );
+    }
+    found
+}
+
+/// Which of `executables` the store holds, found by the hash of each file.
+fn stored<'a>(store: &Path, executables: &'a [PathBuf]) -> Vec<&'a PathBuf> {
+    let objects = find_files(&store.join("actions/cas"), |_| true);
+    assert!(!objects.is_empty(), "the store should hold the libraries");
+    executables
+        .iter()
+        .filter(|executable| {
+            let digest = mbx_cache_core::CacheDigest::blake3_file(executable).unwrap();
+            objects
+                .iter()
+                .any(|object| file_name_is(object, |name| name.starts_with(&digest.hash)))
+        })
+        .collect()
+}
+
+/// A store and two checkouts of the fixture.
+struct Checkouts {
+    store: tempfile::TempDir,
+    first: tempfile::TempDir,
+    second: tempfile::TempDir,
+    reports: tempfile::TempDir,
+}
+
+impl Checkouts {
+    fn new() -> Self {
+        let checkouts = Self {
+            store: tempfile::tempdir().unwrap(),
+            first: tempfile::tempdir().unwrap(),
+            second: tempfile::tempdir().unwrap(),
+            reports: tempfile::tempdir().unwrap(),
+        };
+        write_every_kind(checkouts.first.path());
+        write_every_kind(checkouts.second.path());
+        checkouts
+    }
+
+    /// Run `arguments` in the first checkout and then in the second, each with
+    /// a new command from `mbx`, and return what each of the two recorded.
+    fn run(
+        &self,
+        mbx: &dyn Fn() -> Command,
+        arguments: &[&str],
+        settings: &[(&str, &str)],
+    ) -> [Vec<Unit>; 2] {
+        [self.first.path(), self.second.path()].map(|project| {
+            cargo_with_command(
+                mbx(),
+                project,
+                self.store.path(),
+                &self.reports.path().join("report.json"),
+                arguments,
+                settings,
+            );
+            latest_units(self.store.path())
+        })
+    }
+
+    fn executables(&self) -> Vec<PathBuf> {
+        let mut executables = linked_executables(self.first.path());
+        executables.extend(linked_executables(self.second.path()));
+        executables
+    }
+}
+
+const EVERY_TARGET: [&str; 3] = ["build", "--all-targets", "--offline"];
+
+/// Assert that `units` has a unit of each of `kinds` and the benchmark, so that
+/// a claim about all units of a kind is a claim about something.
+fn assert_has_kinds(units: &[Unit], kinds: &[&str]) {
+    for kind in kinds {
+        assert!(
+            units.iter().any(|unit| unit.kind.as_deref() == Some(kind)),
+            "no {kind} unit: {units:#?}"
+        );
+    }
+    assert!(
+        units
+            .iter()
+            .any(|unit| unit.krate == "speed" && unit.is_executable()),
+        "no benchmark: {units:#?}"
+    );
+}
+
+const EVERY_KIND: [&str; 5] = ["lib", "proc-macro", "build-script", "bin", "test"];
+
+/// Build every target in two checkouts, and assert that only the test binaries
+/// and the executables stay out of the store.
+fn assert_executables_stay_out(mbx: &dyn Fn() -> Command) {
+    let checkouts = Checkouts::new();
+    let builds = checkouts.run(mbx, &EVERY_TARGET, &[]);
+    for units in &builds {
+        assert_has_kinds(units, &EVERY_KIND);
+        for unit in units.iter().filter(|unit| unit.is_executable()) {
+            assert_eq!(
+                (
+                    unit.outcome.as_str(),
+                    unit.bypass.as_deref(),
+                    unit.skip_reason.as_deref()
+                ),
+                ("bypass", Some(REASON), Some(REASON)),
+                "{unit:?}"
+            );
+        }
+    }
+    let [_, second] = builds;
+    for unit in second.iter().filter(|unit| !unit.is_executable()) {
+        assert_eq!(unit.outcome, "hit", "{unit:?} in {second:#?}");
+    }
+    let executables = checkouts.executables();
+    assert_eq!(
+        stored(checkouts.store.path(), &executables),
+        Vec::<&PathBuf>::new(),
+        "the store should hold no executable"
+    );
+}
+
+#[test]
+fn executables_stay_out_of_the_store_by_default() {
+    assert_executables_stay_out(&unconfigured_mbx);
+}
+
+#[test]
+fn executables_stay_out_of_the_store_with_the_setting_off() {
+    assert_executables_stay_out(&|| {
+        let mut command = unconfigured_mbx();
+        command.env(VARIABLE, "0");
+        command
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn executables_stay_out_of_the_store_with_the_setting_off_in_the_configuration() {
+    let home = tempfile::tempdir().unwrap();
+    configure(home.path(), "false");
+    assert_executables_stay_out(&|| mbx_configured_in(home.path()));
+}
+
+/// Build every target in two checkouts, and assert that the second restores
+/// every unit and that the store holds every executable.
+fn assert_executables_are_cached(mbx: &dyn Fn() -> Command) {
+    let checkouts = Checkouts::new();
+    let [first, second] = checkouts.run(mbx, &EVERY_TARGET, &[]);
+    for units in [&first, &second] {
+        assert_has_kinds(units, &EVERY_KIND);
+        for unit in units {
+            assert_ne!(unit.outcome, "bypass", "{unit:?}");
+        }
+    }
+    for unit in &second {
+        assert_eq!(unit.outcome, "hit", "{unit:?} in {second:#?}");
+    }
+    let executables = checkouts.executables();
+    assert_eq!(
+        stored(checkouts.store.path(), &executables),
+        executables.iter().collect::<Vec<_>>(),
+        "the store should hold each executable"
+    );
+}
+
+#[test]
+fn executables_are_cached_with_the_setting_on() {
+    assert_executables_are_cached(&|| {
+        let mut command = unconfigured_mbx();
+        command.env(VARIABLE, "1");
+        command
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn executables_are_cached_with_the_setting_on_in_the_configuration() {
+    let home = tempfile::tempdir().unwrap();
+    configure(home.path(), "true");
+    assert_executables_are_cached(&|| mbx_configured_in(home.path()));
+}
+
+#[test]
+fn the_setting_changes_nothing_while_links_are_not_cached() {
+    let [off, on] = ["0", "1"].map(|value| {
+        Checkouts::new().run(
+            &unconfigured_mbx,
+            &EVERY_TARGET,
+            &[("MBX_CACHE_LINKS", "0"), (VARIABLE, value)],
+        )
+    });
+    assert_eq!(off, on);
+    for units in &off {
+        // The session has no row for a proc macro or a build script here.
+        assert_has_kinds(units, &["lib", "bin", "test"]);
+        for unit in units.iter().filter(|unit| unit.is_executable()) {
+            assert_eq!(unit.outcome, "bypass", "{unit:?}");
+            assert_ne!(unit.bypass.as_deref(), Some(REASON), "{unit:?}");
+            assert_eq!(unit.skip_reason, None, "{unit:?}");
+        }
+    }
+}
+
+/// `cargo check` compiles each program and test too, but it links none of them,
+/// so there is no executable to keep out.
+#[test]
+fn a_check_of_programs_and_tests_stays_cached_with_the_setting_off() {
+    let checkouts = Checkouts::new();
+    let [_, second] = checkouts.run(
+        &unconfigured_mbx,
+        &["check", "--all-targets", "--offline"],
+        &[(VARIABLE, "0")],
+    );
+    assert!(
+        second
+            .iter()
+            .any(|unit| unit.kind.as_deref() == Some("bin"))
+            && second
+                .iter()
+                .any(|unit| unit.kind.as_deref() == Some("test")),
+        "{second:#?}"
+    );
+    for unit in &second {
+        assert_eq!(unit.outcome, "hit", "{unit:?} in {second:#?}");
+    }
+}
