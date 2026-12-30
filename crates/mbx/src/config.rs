@@ -2707,6 +2707,7 @@ mod tests {
     /// The disk size the tests below resolve scaled budgets against, so an
     /// assertion describes the scaling rule rather than the disk running it.
     const TEST_DISK: u64 = 400 * GIB;
+
     #[test]
     fn a_build_looks_up_executables_unless_only_that_setting_keeps_them_out() {
         let supported = crate::session::cache_links_supported();
