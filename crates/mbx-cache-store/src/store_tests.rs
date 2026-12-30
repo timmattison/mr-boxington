@@ -5372,6 +5372,42 @@ fn a_free_space_sweep_keeps_a_chosen_object_a_group_has_not_exported() {
 }
 
 #[test]
+fn a_free_space_sweep_with_nothing_to_evict_reads_no_descriptor_for_its_order() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let (action, _, _) = pending_export(store, "github-run-42/held-store");
+    let sweep = || {
+        DESCRIPTOR_READS.with(std::cell::Cell::take);
+        let swept = Collector::new(store)
+            .evicting_first(&is_executable)
+            .collect_for_free_space(0)
+            .unwrap();
+        (
+            swept.export_result_unreadable,
+            swept.collected.removed_objects,
+            DESCRIPTOR_READS.with(std::cell::Cell::take),
+        )
+    };
+
+    let with_a_spare_object = sweep();
+    // The spare object is gone, so the export needs each object that is left.
+    let all_held = sweep();
+    let program = store_object(store, &[1; 4096]);
+    store_unit(store, "rustc", PROGRAM, &[&program]);
+    // A directory in its place fails the read on every platform.
+    let record = LocalActionCache::new(store).path_for(&action).unwrap();
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir(&record).unwrap();
+    let unreadable = sweep();
+
+    assert_eq!(
+        [with_a_spare_object, all_held, unreadable],
+        [(false, 1, 1), (false, 0, 0), (true, 0, 0)],
+        "(export result unreadable, removed objects, descriptor reads)"
+    );
+}
+
+#[test]
 fn choosing_what_goes_first_does_not_count_as_a_use() {
     let directory = tempfile::tempdir().unwrap();
     let store = directory.path();
