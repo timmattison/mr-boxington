@@ -875,19 +875,21 @@ fn a_collection_removes_executables_first_only_with_the_setting_off() {
     }
 }
 
-/// `mbx gc --automatic` is what a build starts in the background.
+/// `mbx gc --automatic` is what a build starts in the background. The shim that
+/// compiles a program can start it too, and then it inherits the variable that
+/// Cargo sets for that program.
 #[test]
 fn an_automatic_sweep_removes_executables_first_only_with_the_setting_off() {
     let filled = FilledStore::new();
     let budget = filled.budget();
-    for value in ["0", "1"] {
+    let sweep = [
+        ("MBX_GC_MAX_SIZE", budget.as_str()),
+        ("MBX_GC_INTERVAL", "0"),
+    ];
+    let from_a_shim = [&sweep[..], &[("CARGO_BIN_NAME", "program")]].concat();
+    for (value, settings) in [("0", &sweep[..]), ("0", &from_a_shim), ("1", &sweep)] {
         let store = filled.copy();
-        collection(
-            store.path(),
-            value,
-            &["--automatic"],
-            &[("MBX_GC_MAX_SIZE", &budget), ("MBX_GC_INTERVAL", "0")],
-        );
+        collection(store.path(), value, &["--automatic"], settings);
         filled.assert_order(value, &filled.left(store.path()));
     }
 }
