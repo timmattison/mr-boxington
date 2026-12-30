@@ -204,15 +204,18 @@ fn latest_units(store: &Path) -> Vec<Unit> {
     units
 }
 
+/// Whether Cargo or rustc keeps a file of the target directory for itself.
+fn is_bookkeeping(path: &Path) -> bool {
+    path.components()
+        .any(|part| part.as_os_str() == ".fingerprint" || part.as_os_str() == "incremental")
+}
+
 /// The executables that a build of every target left in `project`. Cargo gives
 /// some of them two names, and both are here.
 fn linked_executables(project: &Path) -> Vec<PathBuf> {
     let found = find_files(&project.join("target/debug"), |path| {
-        let bookkeeping = path
-            .components()
-            .any(|part| part.as_os_str() == ".fingerprint" || part.as_os_str() == "incremental");
         let extension = path.extension().unwrap_or_default();
-        !bookkeeping
+        !is_bookkeeping(path)
             && extension == std::env::consts::EXE_EXTENSION
             && path.file_stem().is_some_and(|stem| {
                 let stem = stem.to_string_lossy();
@@ -689,4 +692,243 @@ fn a_prefetch_leaves_out_executables_that_a_build_does_not_look_up() {
         executables.iter().collect::<Vec<_>>(),
         "with the setting on, the prefetch should download each executable"
     );
+}
+
+/// The library, the proc macro, and the build script that a build of every
+/// target left in `project`: what stays in the store with the setting off.
+fn linked_dependencies(project: &Path) -> Vec<PathBuf> {
+    let found_by = |matches: &dyn Fn(&Path, &str) -> bool| {
+        let found = find_files(&project.join("target/debug"), |path| {
+            let extension = path.extension().unwrap_or_default().to_string_lossy();
+            !is_bookkeeping(path) && matches(path, &extension)
+        });
+        assert!(!found.is_empty(), "the build should link each dependency");
+        found
+    };
+    let mut dependencies = found_by(&|_, extension| extension == "rlib");
+    dependencies.extend(found_by(&|_, extension| {
+        extension == std::env::consts::DLL_EXTENSION
+    }));
+    // mbx puts a launcher at the path of a build script and keeps the program
+    // that rustc linked beside it.
+    dependencies.extend(found_by(&|_, extension| extension == "mbx-real"));
+    dependencies
+}
+
+/// The objects that hold `files` in `store`.
+fn objects_of(store: &Path, files: &[PathBuf]) -> std::collections::BTreeSet<PathBuf> {
+    let hashes = files
+        .iter()
+        .map(|file| mbx_cache_core::CacheDigest::blake3_file(file).unwrap().hash)
+        .collect::<Vec<_>>();
+    find_files(&store.join("actions/cas"), |object| {
+        file_name_is(object, |name| {
+            hashes.iter().any(|hash| name.starts_with(hash))
+        })
+    })
+    .into_iter()
+    .collect()
+}
+
+/// A store from before the setting was off, and the checkout whose latest build
+/// filled it.
+struct FilledStore {
+    store: tempfile::TempDir,
+    _project: tempfile::TempDir,
+    executables: Vec<PathBuf>,
+    dependencies: Vec<PathBuf>,
+}
+
+/// Which files of [`FilledStore`] a collection left in the store.
+#[derive(Debug, PartialEq, Eq)]
+struct Left<'a> {
+    executables: Vec<&'a PathBuf>,
+    dependencies: Vec<&'a PathBuf>,
+}
+
+impl FilledStore {
+    fn new() -> Self {
+        let store = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        write_every_kind(project.path());
+        cargo_with_command(
+            mbx_command(),
+            project.path(),
+            store.path(),
+            &reports.path().join("report.json"),
+            &EVERY_TARGET,
+            &[(VARIABLE, "1")],
+        );
+        let filled = Self {
+            executables: linked_executables(project.path()),
+            dependencies: linked_dependencies(project.path()),
+            store,
+            _project: project,
+        };
+        assert_eq!(
+            filled.left(filled.store.path()),
+            Left {
+                executables: filled.executables.iter().collect(),
+                dependencies: filled.dependencies.iter().collect(),
+            },
+            "the build should store each file"
+        );
+        filled
+    }
+
+    fn left(&self, store: &Path) -> Left<'_> {
+        Left {
+            executables: stored(store, &self.executables),
+            dependencies: stored(store, &self.dependencies),
+        }
+    }
+
+    /// A copy of the store in which the dependencies are the oldest objects and
+    /// the executables come next. The latest build used all of them, so the
+    /// usual order removes the dependencies first.
+    fn copy(&self) -> tempfile::TempDir {
+        let copy = tempfile::tempdir().unwrap();
+        for file in find_files(self.store.path(), |_| true) {
+            let to = copy
+                .path()
+                .join(file.strip_prefix(self.store.path()).unwrap());
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(&file, &to).unwrap();
+        }
+        for (files, days) in [(&self.executables, 1), (&self.dependencies, 2)] {
+            let used = filetime::FileTime::from_system_time(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400),
+            );
+            for object in objects_of(copy.path(), files) {
+                filetime_compat::set_file_times(object, used, used).unwrap();
+            }
+        }
+        copy
+    }
+
+    /// The size of the store without its executables.
+    fn budget(&self) -> String {
+        let executables: u64 = objects_of(self.store.path(), &self.executables)
+            .iter()
+            .map(|object| object.metadata().unwrap().len())
+            .sum();
+        (store_bytes(self.store.path()) - executables).to_string()
+    }
+
+    /// Assert that a collection with the setting off took the executables and
+    /// left the dependencies, and that one with the setting on did not.
+    fn assert_order(&self, value: &str, left: &Left<'_>) {
+        if value == "0" {
+            assert_eq!(left.executables, Vec::<&PathBuf>::new(), "{left:#?}");
+            assert_eq!(
+                left.dependencies.len(),
+                self.dependencies.len(),
+                "{left:#?}"
+            );
+        } else {
+            assert!(
+                left.dependencies.len() < self.dependencies.len(),
+                "{left:#?}"
+            );
+        }
+    }
+}
+
+/// Run a collection of `store`, on a disk that is not short of space unless
+/// `settings` tells otherwise, and return its output.
+fn collection(store: &Path, value: &str, arguments: &[&str], settings: &[(&str, &str)]) -> String {
+    let output = unconfigured_mbx()
+        .arg("gc")
+        .args(arguments)
+        .env("MBX_CACHE_DIR", store)
+        .env(VARIABLE, value)
+        .env("MBX_GC_MIN_FREE_SIZE", "none")
+        .envs(settings.iter().copied())
+        .output()
+        .expect("mbx should run");
+    assert!(output.status.success(), "{arguments:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// Both ways to preview a collection: alone, and after the pass that removes
+/// the results of idle compiler versions.
+#[test]
+fn a_collection_removes_executables_first_only_with_the_setting_off() {
+    let filled = FilledStore::new();
+    let budget = filled.budget();
+    for (value, compiler_age) in [("0", "none"), ("0", "90d"), ("1", "none")] {
+        let store = filled.copy();
+        let action_store = |arguments: &[&str]| {
+            let report = collection(
+                store.path(),
+                value,
+                &[&["--json", "--max-size", &budget], arguments].concat(),
+                &[("MBX_GC_RUSTC_MAX_AGE", compiler_age)],
+            );
+            serde_json::from_str::<serde_json::Value>(&report).unwrap()["action_store"].clone()
+        };
+        let preview = action_store(&["--dry-run"]);
+        let collected = action_store(&[]);
+        assert_eq!(preview, collected, "{VARIABLE}={value} {compiler_age}");
+        filled.assert_order(value, &filled.left(store.path()));
+    }
+}
+
+/// `mbx gc --automatic` is what a build starts in the background.
+#[test]
+fn an_automatic_sweep_removes_executables_first_only_with_the_setting_off() {
+    let filled = FilledStore::new();
+    let budget = filled.budget();
+    for value in ["0", "1"] {
+        let store = filled.copy();
+        collection(
+            store.path(),
+            value,
+            &["--automatic"],
+            &[("MBX_GC_MAX_SIZE", &budget), ("MBX_GC_INTERVAL", "0")],
+        );
+        filled.assert_order(value, &filled.left(store.path()));
+    }
+}
+
+/// No disk has the free space that this sweep asks for, so it tries to remove
+/// each object. One executable cannot be removed. The order then decides what
+/// that costs: an executable that goes first keeps what a live checkout needs
+/// in the store, and one that goes with the rest does not.
+#[cfg(unix)]
+#[test]
+fn a_sweep_for_free_space_removes_executables_first_only_with_the_setting_off() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Permissions do not stop root.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let filled = FilledStore::new();
+    for value in ["0", "1"] {
+        let store = filled.copy();
+        let blocked = objects_of(store.path(), &filled.executables)
+            .pop_first()
+            .unwrap();
+        let shard = blocked.parent().unwrap();
+        let writable = std::fs::metadata(shard).unwrap().permissions();
+        std::fs::set_permissions(shard, std::fs::Permissions::from_mode(0o555)).unwrap();
+        collection(
+            store.path(),
+            value,
+            &["--max-size", "1TiB"],
+            &[("MBX_GC_MIN_FREE_SIZE", "1PiB")],
+        );
+        std::fs::set_permissions(shard, writable).unwrap();
+
+        assert!(blocked.exists(), "{VARIABLE}={value}");
+        let mut left = filled.left(store.path());
+        left.executables.retain(|file| {
+            objects_of(store.path(), std::slice::from_ref(file))
+                .iter()
+                .any(|object| object.parent() != Some(shard))
+        });
+        filled.assert_order(value, &left);
+    }
 }
