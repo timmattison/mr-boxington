@@ -1352,7 +1352,7 @@ pub(crate) fn guidance(kind: &str) -> &'static str {
             "The invocation uses an `@response-file`; mbx does not model response-file contents yet."
         }
         "unsupported-crate-type" => {
-            "This linked artifact type is outside mbx's current cacheability tier. Compilations that link nothing -- what `cargo check` and clippy run -- are cached whatever their crate type. Where the linker can be identified, `cache_links` caches proc macros and build scripts, and `cache_executables` adds native test binaries and executables. A `staticlib` or a `dylib` is never cached."
+            "This linked artifact type is outside mbx's current cacheability tier. Compilations that link nothing -- what `cargo check` and clippy run -- are cached whatever their crate type. Where the linker can be identified, `cache_links` caches proc macros and build scripts, and `cache_executables` adds native test binaries and executables. A `staticlib`, a `dylib`, or a library with several crate types that include one of these or a `cdylib` is never cached. A native `cdylib` that is the only crate type is cached only on Linux, with `cache_links`."
         }
         "executables-not-cached" => {
             "Expected while `cache_executables` is off: test binaries and executables are linked again in each checkout and stay out of the store. `mbx settings set cache_executables true` (or `MBX_CACHE_EXECUTABLES=1`) caches them."
