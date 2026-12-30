@@ -193,7 +193,8 @@ without_carried_state() {
   local second_target="$BATS_TEST_TMPDIR/default-second"
   local warm_report="$BATS_TEST_TMPDIR/default-warm.json"
 
-  # No MBX_CACHE_LINKS anywhere: this is what an unconfigured machine does.
+  # No MBX_CACHE_LINKS anywhere: this is what a machine does that says only
+  # that it caches executables, as the common setup does.
   run env \
     CARGO_TARGET_DIR="$first_target" \
     "$MBX_BIN" test --offline --no-run --manifest-path "$PROJECT/Cargo.toml"
