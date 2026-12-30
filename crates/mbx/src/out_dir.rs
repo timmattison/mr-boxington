@@ -422,6 +422,7 @@ pub(crate) fn stabilize(real: &Path, root: &Path) -> Result<Option<PathBuf>> {
         &mut manifest,
         &mut files,
         &mut directories,
+        &Links::Refuse,
     )? {
         return Ok(None);
     }
@@ -534,6 +535,7 @@ fn validate_tree(stable: &Path, real: &Path, expected: &[u8]) -> Result<bool> {
             &mut manifest,
             &mut files,
             &mut Vec::new(),
+            &Links::Refuse,
         )?
         || manifest != expected
     {
@@ -689,9 +691,14 @@ fn leased(root: &Path, digest: &str, prune: bool) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// Name `tree` by its content, as [`stabilize`] does, or `None` when it holds
-/// something that cannot be described, such as a symlink.
+/// Name `tree` by what a reader of each of its paths gets, or `None` when it
+/// holds something that cannot be described. A tree with no symlink has the
+/// name that [`stabilize`] gives it. A symlink counts as the file it reads, or
+/// as the directory of the tree it leads to. One that leads nowhere, or to a
+/// directory outside the tree, cannot be described.
 pub(crate) fn content_digest(tree: &Path) -> Result<Option<CacheDigest>> {
+    let canonical = std::fs::canonicalize(tree)
+        .wrap_err_with(|| format!("failed to resolve {}", tree.display()))?;
     let mut manifest = Vec::new();
     let described = describe_tree(
         tree,
@@ -699,19 +706,31 @@ pub(crate) fn content_digest(tree: &Path) -> Result<Option<CacheDigest>> {
         &mut manifest,
         &mut Vec::new(),
         &mut Vec::new(),
+        &Links::Within(&canonical),
     )?;
     Ok(described.then(|| CacheDigest::blake3(&manifest)))
 }
 
+/// What [`describe_tree`] does with a symlink.
+enum Links<'a> {
+    /// Refuse the tree: a copy of it cannot reproduce a link.
+    Refuse,
+    /// Describe what a reader of the link gets, for a tree whose canonical
+    /// root this is. Only for naming a tree, never for copying one.
+    Within(&'a Path),
+}
+
 /// Describe a tree in an order and form that two copies of the same bytes
 /// share: relative paths with `/` separators, the executable bit, and each
-/// file's content digest. Returns `false` for a tree that cannot be copied.
+/// file's content digest. Returns `false` for a tree that cannot be described,
+/// which `links` decides for a tree that holds a symlink.
 fn describe_tree(
     root: &Path,
     relative: &Path,
     manifest: &mut Vec<u8>,
     files: &mut Vec<(PathBuf, bool)>,
     directories: &mut Vec<PathBuf>,
+    links: &Links<'_>,
 ) -> Result<bool> {
     let directory = root.join(relative);
     let mut entries = std::fs::read_dir(&directory)
@@ -732,16 +751,42 @@ fn describe_tree(
         }
         let path = relative.join(name);
         let spelled = path.to_string_lossy().replace('\\', "/");
-        let metadata = std::fs::symlink_metadata(entry.path())?;
+        let mut metadata = std::fs::symlink_metadata(entry.path())?;
         if metadata.file_type().is_symlink() {
-            return Ok(false);
-        } else if metadata.is_dir() {
+            let Links::Within(tree) = links else {
+                return Ok(false);
+            };
+            // The text of a link can stay the same while what it reads
+            // changes, so the link is followed.
+            let Ok(followed) = std::fs::metadata(entry.path()) else {
+                return Ok(false);
+            };
+            if followed.is_dir() {
+                // Not walked: the walk describes a directory of the tree at
+                // its own place, which also rules out a loop. A walk outside
+                // the tree has no bound.
+                let target = std::fs::canonicalize(entry.path())?;
+                let Some(target) = target.strip_prefix(tree).ok().and_then(Path::to_str) else {
+                    return Ok(false);
+                };
+                let target = target.replace('\\', "/");
+                manifest.extend_from_slice(b"l ");
+                manifest.extend_from_slice(format!("{}:", spelled.len()).as_bytes());
+                manifest.extend_from_slice(spelled.as_bytes());
+                manifest.extend_from_slice(format!("{}:", target.len()).as_bytes());
+                manifest.extend_from_slice(target.as_bytes());
+                manifest.push(b'\n');
+                continue;
+            }
+            metadata = followed;
+        }
+        if metadata.is_dir() {
             manifest.extend_from_slice(b"d ");
             manifest.extend_from_slice(format!("{}:", spelled.len()).as_bytes());
             manifest.extend_from_slice(spelled.as_bytes());
             manifest.push(b'\n');
             directories.push(path.clone());
-            if !describe_tree(root, &path, manifest, files, directories)? {
+            if !describe_tree(root, &path, manifest, files, directories, links)? {
                 return Ok(false);
             }
         } else if metadata.is_file() {
@@ -830,6 +875,7 @@ fn materialize(
         &mut copied_manifest,
         &mut Vec::new(),
         &mut Vec::new(),
+        &Links::Refuse,
     );
     if !matches!(described, Ok(true)) || copied_manifest != manifest {
         let _ = remove_tree(&staging);

@@ -407,8 +407,11 @@ of these reasons, for any reason in the next section, or because
 `cache_executables` is off, still compiles with its own incremental state, as an
 uncached library does. Only the link stays out of the cache; an edit recompiles
 only what changed. When the build script writes other files to `OUT_DIR`, mbx
-discards that state, because rustc does not notice each such change. Build
-scripts are left out. The same settings control this as for an uncached library:
+discards that state, because rustc does not notice each such change. mbx cannot
+make that comparison when `OUT_DIR` holds a dangling link, a link to a
+directory outside `OUT_DIR`, or a file name with a backslash or a newline. The
+unit then compiles without that state. Build scripts are left out. The same
+settings control this as for an uncached library:
 [`learned_incremental`](/incremental) (`MBX_LEARNED_INCREMENTAL=0`) turns it
 off only when `eager_incremental` and `shared_incremental` are off.
 

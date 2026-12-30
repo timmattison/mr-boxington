@@ -873,7 +873,8 @@ fn measure_out_dir_validation() {
             Path::new(""),
             &mut manifest,
             &mut files,
-            &mut directories
+            &mut directories,
+            &Links::Refuse
         )
         .unwrap()
     );
