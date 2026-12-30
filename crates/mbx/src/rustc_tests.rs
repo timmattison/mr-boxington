@@ -2575,7 +2575,7 @@ fn an_executable_is_a_linked_program_or_test() {
         links_an_executable(&arguments, name)
     };
     for (name, arguments) in [
-        // A program, an example, and a library that Cargo builds as an example.
+        // A program or an example, with each spelling of the flags.
         ("app", &["--crate-type", "bin", "--emit=dep-info,link"][..]),
         (
             "app",
@@ -2606,6 +2606,16 @@ fn an_executable_is_a_linked_program_or_test() {
             &["--crate-type=lib", "--emit=dep-info,metadata,link"][..],
         ),
         ("app", &["--crate-type=rlib", "--emit=link"]),
+        // An example that is a library.
+        (
+            "shared",
+            &[
+                "examples/shared.rs",
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata,link",
+            ],
+        ),
         (
             "derive",
             &["--crate-type=proc-macro", "--emit=dep-info,link"],
