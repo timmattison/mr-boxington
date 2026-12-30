@@ -2694,6 +2694,11 @@ fn run_transparent_rustc(
                     bypassed.and_then(crate::rustc::Bypass::skip_reason),
                     duration_ns(started.elapsed()),
                 );
+                // This link wrote as much to the target directory as a cached
+                // one, which looks at the disk as well.
+                if bypassed == Some(crate::rustc::Bypass::Executable) {
+                    check_disk_after_compile();
+                }
                 if state_kept && status.success() {
                     return ExitCode::FAILURE;
                 }
@@ -2761,6 +2766,11 @@ fn run_transparent_rustc(
                     bypassed.and_then(crate::rustc::Bypass::skip_reason),
                     duration_ns(started.elapsed()),
                 );
+                // This link wrote as much to the target directory as a cached
+                // one, which looks at the disk as well.
+                if bypassed == Some(crate::rustc::Bypass::Executable) {
+                    check_disk_after_compile();
+                }
                 if state_kept && status.success() {
                     exit_code = 1;
                 }
