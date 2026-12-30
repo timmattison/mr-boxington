@@ -313,8 +313,10 @@ identity. A WebAssembly link still bypasses when it uses:
 
 ### Host links
 
-mbx caches host test binaries, executables, and proc macros on Linux, macOS,
-and Windows by putting the rest of the link into the key:
+mbx can cache host proc macros, build scripts, and, with
+[`cache_executables`](#test-binaries-and-executables) on, test binaries and
+executables. It does so on Linux, macOS, and Windows by putting the rest of the
+link into the key:
 
 | Host | The key also identifies |
 | --- | --- |
