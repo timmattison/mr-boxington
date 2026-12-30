@@ -50,7 +50,8 @@ _common_setup() {
   export XDG_DATA_HOME="$BATS_TEST_TMPDIR/data"
   export MBX_CACHE_DIR="$BATS_TEST_TMPDIR/cache/mbx"
   # These suites are about how mbx stores and restores what it builds, and that
-  # includes executables. A test of the default unsets this again.
+  # includes executables. crates/mbx/tests/build/cache_executables.rs tests the
+  # default.
   export MBX_CACHE_EXECUTABLES=1
   mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"
   cd "$BATS_TEST_TMPDIR" || return 1
