@@ -485,3 +485,87 @@ fn an_edited_program_starts_from_its_own_state_with_the_setting_off() {
         ]
     );
 }
+
+/// A linked executable is large, and it goes to the target directory whether or
+/// not the store gets a copy. A disk that is short of space afterwards needs a
+/// collection before the build ends.
+#[cfg(unix)]
+#[test]
+fn a_low_disk_starts_collection_after_a_link_with_either_value() {
+    let claimed = ["1", "0"].map(|value| (value, a_link_starts_collection(value)));
+    assert_eq!(claimed, [("1", true), ("0", true)]);
+}
+
+/// Whether a collector claims the store of a build on a low disk after the
+/// first of its two programs is linked.
+#[cfg(unix)]
+fn a_link_starts_collection(cache_executables: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    // Two programs and nothing else, so that no other compilation can look at
+    // the disk.
+    let sources = project.path().join("src/bin");
+    std::fs::create_dir_all(&sources).unwrap();
+    std::fs::write(
+        project.path().join("Cargo.toml"),
+        "[package]\nname = \"programs\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    for name in ["one", "two"] {
+        std::fs::write(sources.join(format!("{name}.rs")), "fn main() {}\n").unwrap();
+    }
+    generate_lockfile(project.path());
+
+    // The second compiler waits until a collector claims the store. The limit
+    // of a minute only ends a build in which none does.
+    let wrapper = project.path().join("waiting-rustc");
+    let linked = project.path().join("linked");
+    let claimed = project.path().join("claimed");
+    let stamp = store.path().join("actions/gc/v1/last-sweep");
+    std::fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+case " $* " in
+  *" --crate-name one "*|*" --crate-name two "*)
+    if [ -e "$TEST_LINKED" ]; then
+      attempts=0
+      while [ ! -e "$TEST_STAMP" ] && [ "$attempts" -lt 600 ]; do
+        sleep 0.1
+        attempts=$((attempts + 1))
+      done
+      if [ -e "$TEST_STAMP" ]; then : > "$TEST_CLAIMED"; fi
+    else
+      : > "$TEST_LINKED"
+    fi
+    ;;
+esac
+exec "$TEST_REAL_RUSTC" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let real_rustc = which::which("rustc").unwrap();
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("build.json"),
+        &[
+            (VARIABLE, cache_executables),
+            ("CARGO_BUILD_JOBS", "1"),
+            ("MBX_GC_AUTO", "1"),
+            ("MBX_GC_MIN_FREE_SIZE", "1PiB"),
+            ("MBX_GC_INTERVAL", "1h"),
+            ("RUSTC", wrapper.to_str().unwrap()),
+            ("TEST_REAL_RUSTC", real_rustc.to_str().unwrap()),
+            ("TEST_LINKED", linked.to_str().unwrap()),
+            ("TEST_CLAIMED", claimed.to_str().unwrap()),
+            ("TEST_STAMP", stamp.to_str().unwrap()),
+        ],
+    );
+    assert!(linked.exists(), "no program was compiled");
+    claimed.exists()
+}
