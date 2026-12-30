@@ -1005,6 +1005,9 @@ fn shared_incremental_any_path_reuses_a_programs_objects_in_another_checkout() {
         SHARED[0],
         SHARED[1],
         ("MBX_SHARED_INCREMENTAL_ANY_PATH", "1"),
+        // Without debug info, rustc does not hash where a dependency is, and a
+        // Cargo configuration on this machine may turn debug info off.
+        ("CARGO_PROFILE_DEV_DEBUG", "2"),
     ];
     let write = |project: &Path| {
         write_shared_project(project);
