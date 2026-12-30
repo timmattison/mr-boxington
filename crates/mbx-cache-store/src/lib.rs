@@ -3283,7 +3283,7 @@ fn names_compiler(wanted: &str, version: &str) -> bool {
 
 /// The compiler version a rustc action descriptor was keyed under.
 fn rustc_version_of(cas: &LocalCas, action: &CacheDigest) -> Option<String> {
-    let bytes = read_descriptor(cas, action)?;
+    let bytes = read_blob(cas, action)?;
     let descriptor: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     if descriptor.get("kind")?.as_str()? != "rustc" {
         return None;
@@ -4038,9 +4038,17 @@ fn root_tree(
     }
 }
 
+/// The bytes of a blob that describes a result or its outputs.
+///
+/// The walks here read the blobs of results that no build asked for, so a read
+/// must not count as a use: it would rank those blobs above the outputs they
+/// describe in the next collection.
+fn read_blob(cas: &LocalCas, digest: &CacheDigest) -> Option<Vec<u8>> {
+    mbx_cache_core::read_untouched(&cas.path_for(digest).ok()?).ok()
+}
+
 fn read_captured_output(cas: &LocalCas, digest: &CacheDigest) -> Option<CapturedOutput> {
-    let bytes = std::fs::read(cas.path_for(digest).ok()?).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    serde_json::from_slice(&read_blob(cas, digest)?).ok()
 }
 
 /// The packed incremental state that belongs with a result whose output tree
@@ -4052,16 +4060,13 @@ fn read_captured_output(cas: &LocalCas, digest: &CacheDigest) -> Option<Captured
 /// store without it still holds a complete result; the walks skip it then.
 fn stored_state_object(cas: &LocalCas, output_root: &CacheDigest) -> Option<CacheDigest> {
     let root = read_directory(cas, output_root)?;
-    let state = mbx_cache_core::incremental_state_object(&root, |digest| {
-        std::fs::read(cas.path_for(digest).ok()?).ok()
-    })?;
+    let state = mbx_cache_core::incremental_state_object(&root, |digest| read_blob(cas, digest))?;
     let length = std::fs::metadata(cas.path_for(&state).ok()?).ok()?.len();
     (length == state.size).then_some(state)
 }
 
 fn read_directory(cas: &LocalCas, digest: &CacheDigest) -> Option<CacheDirectory> {
-    let bytes = std::fs::read(cas.path_for(digest).ok()?).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    serde_json::from_slice(&read_blob(cas, digest)?).ok()
 }
 
 fn root_digest(cas: &LocalCas, rooted: &mut HashSet<PathBuf>, digest: &CacheDigest) {
@@ -4114,7 +4119,7 @@ fn chosen_objects(store: &Path, results: &[Entry], chosen: &DescriptorFilter) ->
         .partition(|action| {
             #[cfg(test)]
             DESCRIPTOR_READS.with(|count| count.set(count.get() + 1));
-            read_descriptor(&cas, action).is_some_and(|bytes| chosen(&bytes))
+            read_blob(&cas, action).is_some_and(|bytes| chosen(&bytes))
         });
     if accepted.is_empty() {
         return HashSet::new();
@@ -4124,11 +4129,6 @@ fn chosen_objects(store: &Path, results: &[Entry], chosen: &DescriptorFilter) ->
         objects.remove(&path);
     }
     objects
-}
-
-/// The bytes of an action descriptor, read without counting as a use of it.
-fn read_descriptor(cas: &LocalCas, action: &CacheDigest) -> Option<Vec<u8>> {
-    mbx_cache_core::read_untouched(&cas.path_for(action).ok()?).ok()
 }
 
 /// What decides which object a collection evicts next.
