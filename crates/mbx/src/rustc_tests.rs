@@ -2567,12 +2567,27 @@ fn an_executable_kept_out_of_the_store_keeps_state() {
     }
 }
 
+/// The descriptor of an action as the store holds it, as far as its kind goes.
+fn descriptor_of(kind: &str, name: &str, arguments: &[&str]) -> Vec<u8> {
+    let mut all = vec![format!("--crate-name={name}")];
+    all.extend(arguments.iter().map(|argument| argument.to_string()));
+    serde_json::to_vec(&serde_json::json!({ "kind": kind, "arguments": all })).unwrap()
+}
+
 /// Only the units that `cache_executables` is about, and only when rustc links.
+/// A live compilation and the descriptor that the store holds of it get one
+/// answer, so the collector chooses what a build does not look up.
 #[test]
 fn an_executable_is_a_linked_program_or_test() {
     let links = |name: &str, arguments: &[&str]| {
+        let described = describes_an_executable(&descriptor_of("rustc", name, arguments));
         let arguments: Vec<_> = arguments.iter().map(OsString::from).collect();
-        links_an_executable(&arguments, name)
+        let live = links_an_executable(
+            &arguments,
+            mbx_cache_rustc::is_build_script_crate_name(name),
+        );
+        assert_eq!(live, described, "{name}: {arguments:?}");
+        live
     };
     for (name, arguments) in [
         // A program or an example, with each spelling of the flags.
@@ -4039,44 +4054,27 @@ fn an_artifact_is_heard_only_when_its_notification_was_sent() {
     assert!(Heard::Lines(notification.to_vec()).an_artifact(b"warning: unused"));
 }
 
-/// The descriptor spells each flag and its value as one argument.
+/// A descriptor with no clear kind is not one of an executable. The table of
+/// [`an_executable_is_a_linked_program_or_test`] has the kinds of rustc.
 #[test]
-fn a_descriptor_of_a_program_or_test_describes_an_executable() {
-    let describes = |kind: &str, name: &str, arguments: &[&str]| {
-        let mut all = vec![format!("--crate-name={name}")];
-        all.extend(arguments.iter().map(|argument| argument.to_string()));
-        let descriptor = serde_json::json!({ "kind": kind, "arguments": all });
-        describes_an_executable(&serde_json::to_vec(&descriptor).unwrap())
-    };
-    for arguments in [
-        &["--crate-type=bin", "--emit=dep-info,link"][..],
-        &["--test", "--emit=dep-info,link"],
-        &["--cfg=test", "--emit=dep-info,link"],
-    ] {
-        assert!(describes("rustc", "app", arguments), "{arguments:?}");
-    }
-    for (kind, name, arguments) in [
-        (
-            "rustc",
-            "app",
-            &["--crate-type=lib", "--emit=dep-info,link"][..],
-        ),
-        (
-            "rustc",
-            "derive",
-            &["--crate-type=proc-macro", "--emit=dep-info,link"],
-        ),
-        (
-            "rustc",
-            "build_script_build",
-            &["--crate-type=bin", "--emit=dep-info,link"],
-        ),
-        ("cc", "app", &["--crate-type=bin", "--emit=dep-info,link"]),
+fn a_descriptor_with_no_clear_kind_describes_no_executable() {
+    let program = ["--crate-type=bin", "--emit=dep-info,link"];
+    assert!(describes_an_executable(&descriptor_of(
+        "rustc", "app", &program
+    )));
+    for descriptor in [
+        descriptor_of("cc", "app", &program),
+        descriptor_of("build-script", "app", &program),
+        descriptor_of("rustc", "app", &["--emit=dep-info,link"]),
+        br#"{"kind":"rustc"}"#.to_vec(),
+        br#"{"arguments":["--crate-type=bin"]}"#.to_vec(),
+        b"--test".to_vec(),
+        Vec::new(),
     ] {
         assert!(
-            !describes(kind, name, arguments),
-            "{kind} {name}: {arguments:?}"
+            !describes_an_executable(&descriptor),
+            "{}",
+            String::from_utf8_lossy(&descriptor)
         );
     }
-    assert!(!describes_an_executable(b"--test"));
 }
