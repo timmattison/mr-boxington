@@ -569,3 +569,40 @@ exec "$TEST_REAL_RUSTC" "$@"
     assert!(linked.exists(), "no program was compiled");
     claimed.exists()
 }
+
+/// Both reports about the last build name the reason, and `mbx analyze`, which
+/// gives advice, names the setting that decides it.
+#[test]
+fn explain_and_analyze_show_that_the_setting_kept_an_executable_out() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_every_kind(project.path());
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("build.json"),
+        &[(VARIABLE, "0")],
+    );
+    let report = |arguments: &[&str]| {
+        let output = unconfigured_mbx()
+            .current_dir(project.path())
+            .args(arguments)
+            .env("MBX_CACHE_DIR", store.path())
+            .output()
+            .expect("mbx should run");
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        [output.stdout, output.stderr]
+            .map(|text| String::from_utf8_lossy(&text).into_owned())
+            .concat()
+    };
+    let explained = report(&["explain", "--last"]);
+    assert!(explained.contains(REASON), "{explained}");
+    assert!(
+        !explained.contains("rerun the command above"),
+        "{explained}"
+    );
+    let analyzed = report(&["analyze"]);
+    assert!(analyzed.contains(REASON), "{analyzed}");
+    assert!(analyzed.contains(SETTING), "{analyzed}");
+}

@@ -1519,10 +1519,28 @@ mod tests {
             "unknown-flag",
             "unknown-codegen-option",
             "unmapped-absolute-path",
+            "executables-not-cached",
             "cc-standard-input",
         ] {
             assert_ne!(guidance(kind), generic, "{kind} has no guidance of its own");
         }
+    }
+
+    /// The setting is the whole answer, so a replay has nothing to add to it.
+    #[test]
+    fn an_executable_kept_out_of_the_store_needs_the_setting_and_no_replay() {
+        let kind = mbx_cache_rustc::BypassReason::ExecutablesNotCached.kind();
+        for change in [
+            "mbx settings set cache_executables true",
+            "MBX_CACHE_EXECUTABLES=1",
+        ] {
+            assert!(guidance(kind).contains(change), "{}", guidance(kind));
+        }
+        let counts = BTreeMap::from([("hit", 7), (kind, 3)]);
+        assert_eq!(
+            bypass_hints(&counts, NAMES, |_| false),
+            Vec::<String>::new()
+        );
     }
 
     const NAMES: &[&str] = &["GCC_EXEC_PREFIX", "COMPILER_PATH"];
