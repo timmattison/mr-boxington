@@ -219,21 +219,13 @@ pub(super) fn run(
     // sweep that fails afterwards must still get credit for what it freed.
     let compilers_selected = selection.max_age.is_some() || selection.release.is_some();
     let mut named_failure = None;
-    let sessions = retention.sessions();
+    let store_collector = store_collector(&store, retention);
     let (outcome, stale_bytes) = match (dry_run, compilers_selected) {
         (true, true) => (
-            store::gc_dry_run_after_compilers_with_sessions(
-                &store,
-                store_budget,
-                &selection,
-                sessions,
-            ),
+            store_collector.preview_after_compilers(store_budget, &selection),
             0,
         ),
-        (true, false) => (
-            store::gc_dry_run_with_sessions(&store, store_budget, sessions),
-            0,
-        ),
+        (true, false) => (store_collector.preview(store_budget), 0),
         (false, _) => {
             // A failed age-based pass is housekeeping the budget sweep covers.
             // A version the user named is the point of the run: sweep the
@@ -248,7 +240,8 @@ pub(super) fn run(
                 });
             let stale_bytes = stale.removed_bytes;
             (
-                store::gc_with_sessions(&store, store_budget, sessions)
+                store_collector
+                    .collect(store_budget)
                     .map(|outcome| with_stale_compilers(stale, outcome)),
                 stale_bytes,
             )
@@ -907,6 +900,17 @@ pub(super) fn target_removals(outcome: &target::CollectionOutcome, dry_run: bool
     lines
 }
 
+/// The collector of `store` under `retention`, for each way to collect it: the
+/// command, its preview, the automatic sweep, and the sweep for free space.
+fn store_collector<'a>(store: &'a Path, retention: &RetentionSettings) -> store::Collector<'a> {
+    let collector = store::Collector::new(store).with_sessions(retention.sessions());
+    if retention.evict_executables_first {
+        collector.evicting_first(&crate::rustc::describes_an_executable)
+    } else {
+        collector
+    }
+}
+
 /// One line describing what a sweep evicted.
 ///
 /// Shared so the explicit command and the automatic sweep cannot drift into
@@ -1050,24 +1054,23 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
         release: None,
     };
     let stale = stale_compilers(&config.store_dir(), &selection, false);
-    let outcome =
-        match store::gc_with_sessions(&config.store_dir(), store_budget, retention.sessions()) {
-            Ok(outcome) => with_stale_compilers(stale, outcome),
-            Err(error) => {
-                log::warn!("the store was not swept: {error}");
-                // The budget sweep did not measure the store, so measure it here
-                // rather than report the empty default as what remains.
-                let remaining =
-                    store::stats(&config.store_dir()).map_or(0, |stats| stats.total_bytes());
-                with_stale_compilers(
-                    stale,
-                    store::GcOutcome {
-                        remaining_bytes: remaining,
-                        ..store::GcOutcome::default()
-                    },
-                )
-            }
-        };
+    let outcome = match store_collector(&config.store_dir(), retention).collect(store_budget) {
+        Ok(outcome) => with_stale_compilers(stale, outcome),
+        Err(error) => {
+            log::warn!("the store was not swept: {error}");
+            // The budget sweep did not measure the store, so measure it here
+            // rather than report the empty default as what remains.
+            let remaining =
+                store::stats(&config.store_dir()).map_or(0, |stats| stats.total_bytes());
+            with_stale_compilers(
+                stale,
+                store::GcOutcome {
+                    remaining_bytes: remaining,
+                    ..store::GcOutcome::default()
+                },
+            )
+        }
+    };
     sweep.delta.freed_store_bytes = outcome.removed_bytes;
     if outcome.removed_bytes > 0 {
         sweep.lines.push(evictions(&outcome));
@@ -1848,7 +1851,7 @@ fn collect_low_disk_store(
     // cost it the build it just ran, so they are not part of what a short
     // disk can claim. `gc.store_reserve_size` still stops the store from
     // taking the last of the disk.
-    let swept = match store::gc_for_free_space(&store, limit, retention.sessions()) {
+    let swept = match store_collector(&store, retention).collect_for_free_space(limit) {
         Ok(swept) => swept,
         Err(error) => {
             log::warn!("the store was not swept: {error}");

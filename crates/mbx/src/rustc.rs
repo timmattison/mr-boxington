@@ -324,7 +324,8 @@ fn compile_cached(
         && !session::cache_executables_requested()
         && links_an_executable(
             scanned,
-            &session::crate_name_argument(scanned).unwrap_or_default(),
+            session::crate_name_argument(scanned)
+                .is_some_and(|name| session::is_cargo_build_script(&name)),
         )
     {
         return Err(BypassReason::ExecutablesNotCached.into());
@@ -4665,9 +4666,16 @@ pub(crate) fn compiler_unit_kind(
     arguments: &[std::ffi::OsString],
     crate_name: &str,
 ) -> Option<String> {
+    unit_kind(arguments, session::is_cargo_build_script(crate_name))
+}
+
+/// [`compiler_unit_kind`], decided from its parameters alone.
+/// `named_as_build_script` tells whether the crate has the name of a build
+/// script.
+fn unit_kind(arguments: &[OsString], named_as_build_script: bool) -> Option<String> {
     // A library can share a build script's crate name, but never its crate
     // type, so the name alone is not enough.
-    if session::is_cargo_build_script(crate_name) && session::compiles_only_a_binary(arguments) {
+    if named_as_build_script && session::compiles_only_a_binary(arguments) {
         return Some("build-script".into());
     }
     if arguments.iter().any(|arg| arg == "--test") {
@@ -4707,12 +4715,17 @@ pub(crate) fn compiler_unit_kind(
 /// benchmark. A proc macro and a build script are not among them, and neither
 /// is a compilation that links nothing, such as a `cargo check`.
 ///
-/// Decided from the arguments alone, so that it gives one answer for a live
-/// compilation and for one the store describes.
-pub(crate) fn links_an_executable(arguments: &[OsString], crate_name: &str) -> bool {
+/// `compile_cached` asks this about a live compilation, and the prefetch and the
+/// store's collector about one that the store describes, by
+/// [`describes_an_executable`]. The answer comes from the parameters alone, so
+/// it does not depend on the process that asks. `named_as_build_script` is the
+/// one thing the two can know differently: Cargo's environment tells a live
+/// program that only shares the name of a build script from a real one, and a
+/// descriptor holds no more than the name.
+fn links_an_executable(arguments: &[OsString], named_as_build_script: bool) -> bool {
     !session::is_compiler_query(arguments)
         && session::emits_link(arguments)
-        && match compiler_unit_kind(arguments, crate_name).as_deref() {
+        && match unit_kind(arguments, named_as_build_script).as_deref() {
             Some("bin" | "test") => true,
             Some(_) => false,
             // Cargo names no crate type for a target with `harness = false`.
@@ -4722,7 +4735,8 @@ pub(crate) fn links_an_executable(arguments: &[OsString], crate_name: &str) -> b
 
 /// Whether an action descriptor that the store holds is for a test binary or
 /// an executable, by [`links_an_executable`]. A descriptor that does not parse
-/// as one of rustc is for neither.
+/// as one of rustc is for neither, and neither is one with the crate name of a
+/// build script.
 pub(crate) fn describes_an_executable(descriptor: &[u8]) -> bool {
     #[derive(Deserialize)]
     struct Described {
@@ -4734,7 +4748,8 @@ pub(crate) fn describes_an_executable(descriptor: &[u8]) -> bool {
         described.kind == "rustc"
             && links_an_executable(
                 &arguments,
-                &session::crate_name_argument(&arguments).unwrap_or_default(),
+                session::crate_name_argument(&arguments)
+                    .is_some_and(|name| mbx_cache_rustc::is_build_script_crate_name(&name)),
             )
     })
 }

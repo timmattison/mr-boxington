@@ -730,8 +730,10 @@ objects. An existing store already out of space and missing the lock may need
 a small amount of space freed before low-disk collection can safely resume.
 
 The store's own `gc.max_size` budget is separate: a store over that budget
-still evicts these results, after everything else. Builds with no export
-group, which is every build outside such a CI job, are not affected.
+still evicts these results, after everything else. Only the test binaries and
+executables among them go first while
+[`cache_executables`](/limits#test-binaries-and-executables) is off. Builds with
+no export group, which is every build outside such a CI job, are not affected.
 
 If collection cannot free enough, mbx logs a warning and leaves the rest to
 you. The next build reports what was removed and why:
@@ -816,6 +818,10 @@ restores something. Within each class the objects builds used longest ago go
 first. mbx records a use when a build restores an object, at most once a day
 per object, so that order is to the day and does not depend on the
 filesystem's access-time settings. A poor choice costs a recompile, not correctness.
+
+While [`cache_executables`](/limits#test-binaries-and-executables) is off, stored
+test binaries and executables go before all of those classes, because no build
+restores them. They stay until a collection has to evict something.
 
 The action-store budget covers action objects and results. Prediction data,
 checkout records, and temporary downloads add overhead.

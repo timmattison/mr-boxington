@@ -2230,24 +2230,12 @@ fn checkout_record_path(store: &Path, identity: &str, workspace_root: &Path) -> 
 /// nothing has restored since it was written ranks by its write. Evicting a
 /// live object costs a recompile, never correctness.
 pub fn gc(store: &Path, max_bytes: u64) -> Result<GcOutcome> {
-    gc_with_mode(
-        store,
-        max_bytes,
-        false,
-        HashSet::new(),
-        SessionRetention::default(),
-    )
+    Collector::new(store).collect(max_bytes)
 }
 
 /// Describe the collection `gc` would perform without changing the store.
 pub fn gc_dry_run(store: &Path, max_bytes: u64) -> Result<GcOutcome> {
-    gc_with_mode(
-        store,
-        max_bytes,
-        true,
-        HashSet::new(),
-        SessionRetention::default(),
-    )
+    Collector::new(store).preview(max_bytes)
 }
 
 /// Collect with explicit session event retention limits.
@@ -2256,7 +2244,9 @@ pub fn gc_with_sessions(
     max_bytes: u64,
     sessions: SessionRetention,
 ) -> Result<GcOutcome> {
-    gc_with_mode(store, max_bytes, false, HashSet::new(), sessions)
+    Collector::new(store)
+        .with_sessions(sessions)
+        .collect(max_bytes)
 }
 
 /// Report collection with explicit session event retention limits.
@@ -2265,7 +2255,118 @@ pub fn gc_dry_run_with_sessions(
     max_bytes: u64,
     sessions: SessionRetention,
 ) -> Result<GcOutcome> {
-    gc_with_mode(store, max_bytes, true, HashSet::new(), sessions)
+    Collector::new(store)
+        .with_sessions(sessions)
+        .preview(max_bytes)
+}
+
+/// Collections of one store that all obey the same rules.
+///
+/// The rules are what a caller decides once, from its configuration. Each
+/// collection gets only its budget, so no kind of collection can miss a rule.
+#[derive(Clone, Copy)]
+pub struct Collector<'a> {
+    store: &'a Path,
+    sessions: SessionRetention,
+    evict_first: Option<&'a DescriptorFilter>,
+}
+
+/// Chooses results by the bytes of their action descriptors. See
+/// [`Collector::evicting_first`].
+pub type DescriptorFilter = dyn Fn(&[u8]) -> bool;
+
+impl<'a> Collector<'a> {
+    /// Collect `store` with the default rules.
+    pub fn new(store: &'a Path) -> Self {
+        Self {
+            store,
+            sessions: SessionRetention::default(),
+            evict_first: None,
+        }
+    }
+
+    /// Limit the finished session event files that a collection keeps.
+    #[must_use]
+    pub fn with_sessions(mut self, sessions: SessionRetention) -> Self {
+        self.sessions = sessions;
+        self
+    }
+
+    /// Evict the objects of the results that `chosen` accepts before each
+    /// other object, also when a live checkout or its latest build can reach
+    /// them.
+    ///
+    /// This is for results that no build restores any more. An object that a
+    /// result `chosen` refuses also names keeps its usual place, and so does
+    /// one of a result whose descriptor cannot be read. Only the order changes:
+    /// a collection still stops at its budget. It reads the descriptors only
+    /// when it has something to evict.
+    #[must_use]
+    pub fn evicting_first(mut self, chosen: &'a DescriptorFilter) -> Self {
+        self.evict_first = Some(chosen);
+        self
+    }
+
+    /// Evict objects until the store fits within `max_bytes`, as [`gc`] does.
+    pub fn collect(&self, max_bytes: u64) -> Result<GcOutcome> {
+        self.within_budget(max_bytes, false, HashSet::new())
+    }
+
+    /// Describe what [`Self::collect`] would remove without changing the store.
+    pub fn preview(&self, max_bytes: u64) -> Result<GcOutcome> {
+        self.within_budget(max_bytes, true, HashSet::new())
+    }
+
+    /// Describe what [`gc_compilers`] followed by [`Self::collect`] would
+    /// remove, counting nothing twice and measuring the budget after the
+    /// compiler pass.
+    pub fn preview_after_compilers(
+        &self,
+        max_bytes: u64,
+        selection: &CompilerSelection,
+    ) -> Result<GcOutcome> {
+        let (mut stale, planned) = stale_compilers_pass(self.store, selection, true)?;
+        let budget = self.within_budget(max_bytes, true, planned)?;
+        stale.removed_objects += budget.removed_objects;
+        stale.removed_action_results += budget.removed_action_results;
+        stale.removed_checkout_records += budget.removed_checkout_records;
+        stale.removed_task_manifests += budget.removed_task_manifests;
+        stale.removed_session_streams += budget.removed_session_streams;
+        stale.removed_bytes += budget.removed_bytes;
+        stale.remaining_bytes = budget.remaining_bytes;
+        Ok(stale)
+    }
+
+    /// Collect to free disk space, as [`gc_for_free_space`] does.
+    pub fn collect_for_free_space(&self, max_bytes: u64) -> Result<FreeSpaceOutcome> {
+        collect(
+            self,
+            max_bytes,
+            false,
+            HashSet::new(),
+            PendingExports::KeepRecent {
+                now: SystemTime::now(),
+            },
+        )
+    }
+
+    /// `already_removed` names paths an earlier dry-run pass planned to delete;
+    /// they are treated as gone, so the two plans describe one collection.
+    fn within_budget(
+        &self,
+        max_bytes: u64,
+        dry_run: bool,
+        already_removed: HashSet<PathBuf>,
+    ) -> Result<GcOutcome> {
+        collect(
+            self,
+            max_bytes,
+            dry_run,
+            already_removed,
+            PendingExports::EvictLast,
+        )
+        .map(|outcome| outcome.collected)
+    }
 }
 
 /// How long a result recorded for an export group stays through
@@ -2476,16 +2577,9 @@ pub fn gc_for_free_space(
     max_bytes: u64,
     sessions: SessionRetention,
 ) -> Result<FreeSpaceOutcome> {
-    collect(
-        store,
-        max_bytes,
-        false,
-        HashSet::new(),
-        sessions,
-        PendingExports::KeepRecent {
-            now: SystemTime::now(),
-        },
-    )
+    Collector::new(store)
+        .with_sessions(sessions)
+        .collect_for_free_space(max_bytes)
 }
 
 /// How a collection treats results an export group has not exported yet.
@@ -2505,32 +2599,14 @@ type DanglingReadHook = Box<dyn FnMut(&Path)>;
 #[cfg(test)]
 thread_local! {
     static ACTION_RECORD_CLAIMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many descriptors collections read to choose what goes first.
+    static DESCRIPTOR_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Runs after collection finds a record dangling and before it claims it.
     static AFTER_DANGLING_READ: std::cell::RefCell<Option<DanglingReadHook>> =
         const { std::cell::RefCell::new(None) };
     /// Replaces [`checkout_reads::LIMIT`] for the thread's collections.
     static CHECKOUT_READ_LIMIT: std::cell::Cell<Option<Duration>> =
         const { std::cell::Cell::new(None) };
-}
-
-/// `already_removed` names paths an earlier dry-run pass planned to delete;
-/// they are treated as gone, so the two plans describe one collection.
-fn gc_with_mode(
-    store: &Path,
-    max_bytes: u64,
-    dry_run: bool,
-    already_removed: HashSet<PathBuf>,
-    sessions: SessionRetention,
-) -> Result<GcOutcome> {
-    collect(
-        store,
-        max_bytes,
-        dry_run,
-        already_removed,
-        sessions,
-        PendingExports::EvictLast,
-    )
-    .map(|outcome| outcome.collected)
 }
 
 /// Drop the latest-build receipt of each workspace that is definitely gone.
@@ -2597,13 +2673,17 @@ fn prune_workspace_receipts(store: &Path) {
 }
 
 fn collect(
-    store: &Path,
+    collector: &Collector<'_>,
     max_bytes: u64,
     dry_run: bool,
     already_removed: HashSet<PathBuf>,
-    sessions: SessionRetention,
     pending: PendingExports,
 ) -> Result<FreeSpaceOutcome> {
+    let Collector {
+        store,
+        sessions,
+        evict_first,
+    } = *collector;
     // Taken before the store is listed and held until eviction is over, so a
     // grouped build either is seen here or starts once nothing listed below
     // can still be removed under it.
@@ -2710,22 +2790,15 @@ fn collect(
                 });
             }
         }
-        // `false` sorts first, so unrooted objects go before rooted ones,
-        // rooted ones before those a live checkout's latest build used, and
-        // each class goes oldest-first. The last class does not rest on
-        // access times: a build that re-stores an object another build wrote,
-        // a use within a day of the last recorded one, and a cache restored
-        // from an archive all leave the time where it was. A store with no
-        // records at all roots nothing and this is exactly the LRU it was
-        // before.
-        objects.sort_by_cached_key(|entry| {
-            (
-                rooted.contains(&entry.path),
-                latest.contains(&entry.path),
-                entry.used,
-            )
-        });
-        let evicted = evict_objects(&objects, &rooted, live_bytes, max_bytes, |path| {
+        let order = EvictionOrder {
+            first: evict_first
+                .filter(|_| !objects.is_empty())
+                .map(|chosen| chosen_objects(store, &results, chosen))
+                .unwrap_or_default(),
+            rooted,
+            latest,
+        };
+        let evicted = evict_objects(&mut objects, &order, live_bytes, max_bytes, |path| {
             if dry_run {
                 virtually_removed.insert(path.to_path_buf());
                 Ok(Removal::Removed)
@@ -3097,16 +3170,9 @@ pub fn gc_dry_run_after_compilers_with_sessions(
     selection: &CompilerSelection,
     sessions: SessionRetention,
 ) -> Result<GcOutcome> {
-    let (mut stale, planned) = stale_compilers_pass(store, selection, true)?;
-    let budget = gc_with_mode(store, max_bytes, true, planned, sessions)?;
-    stale.removed_objects += budget.removed_objects;
-    stale.removed_action_results += budget.removed_action_results;
-    stale.removed_checkout_records += budget.removed_checkout_records;
-    stale.removed_task_manifests += budget.removed_task_manifests;
-    stale.removed_session_streams += budget.removed_session_streams;
-    stale.removed_bytes += budget.removed_bytes;
-    stale.remaining_bytes = budget.remaining_bytes;
-    Ok(stale)
+    Collector::new(store)
+        .with_sessions(sessions)
+        .preview_after_compilers(max_bytes, selection)
 }
 
 /// The paths a pass removed, or in a dry run would remove.
@@ -3218,7 +3284,7 @@ fn names_compiler(wanted: &str, version: &str) -> bool {
 
 /// The compiler version a rustc action descriptor was keyed under.
 fn rustc_version_of(cas: &LocalCas, action: &CacheDigest) -> Option<String> {
-    let bytes = mbx_cache_core::read_untouched(&cas.path_for(action).ok()?).ok()?;
+    let bytes = read_blob(cas, action)?;
     let descriptor: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     if descriptor.get("kind")?.as_str()? != "rustc" {
         return None;
@@ -3973,9 +4039,17 @@ fn root_tree(
     }
 }
 
+/// The bytes of a blob that describes a result or its outputs.
+///
+/// The walks here read the blobs of results that no build asked for, so a read
+/// must not count as a use: it would rank those blobs above the outputs they
+/// describe in the next collection.
+fn read_blob(cas: &LocalCas, digest: &CacheDigest) -> Option<Vec<u8>> {
+    mbx_cache_core::read_untouched(&cas.path_for(digest).ok()?).ok()
+}
+
 fn read_captured_output(cas: &LocalCas, digest: &CacheDigest) -> Option<CapturedOutput> {
-    let bytes = std::fs::read(cas.path_for(digest).ok()?).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    serde_json::from_slice(&read_blob(cas, digest)?).ok()
 }
 
 /// The packed incremental state that belongs with a result whose output tree
@@ -3987,16 +4061,13 @@ fn read_captured_output(cas: &LocalCas, digest: &CacheDigest) -> Option<Captured
 /// store without it still holds a complete result; the walks skip it then.
 fn stored_state_object(cas: &LocalCas, output_root: &CacheDigest) -> Option<CacheDigest> {
     let root = read_directory(cas, output_root)?;
-    let state = mbx_cache_core::incremental_state_object(&root, |digest| {
-        std::fs::read(cas.path_for(digest).ok()?).ok()
-    })?;
+    let state = mbx_cache_core::incremental_state_object(&root, |digest| read_blob(cas, digest))?;
     let length = std::fs::metadata(cas.path_for(&state).ok()?).ok()?.len();
     (length == state.size).then_some(state)
 }
 
 fn read_directory(cas: &LocalCas, digest: &CacheDigest) -> Option<CacheDirectory> {
-    let bytes = std::fs::read(cas.path_for(digest).ok()?).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    serde_json::from_slice(&read_blob(cas, digest)?).ok()
 }
 
 fn root_digest(cas: &LocalCas, rooted: &mut HashSet<PathBuf>, digest: &CacheDigest) {
@@ -4036,24 +4107,92 @@ struct ObjectEvictions {
     remaining_bytes: u64,
 }
 
-/// Evict sorted objects without crossing the checkout-protection boundary
-/// when an unrooted object cannot be removed.
+/// The CAS paths that the results `chosen` accepts name, less those that
+/// another result names too.
+///
+/// A result whose descriptor cannot be read is not accepted. As everywhere in
+/// ranking, a result whose own record cannot be read names nothing.
+fn chosen_objects(store: &Path, results: &[Entry], chosen: &DescriptorFilter) -> HashSet<PathBuf> {
+    let cas = LocalCas::new(store);
+    let (accepted, others): (Vec<_>, Vec<_>) = results
+        .iter()
+        .filter_map(|entry| addressed_digest(store, &entry.path, true))
+        .partition(|action| {
+            #[cfg(test)]
+            DESCRIPTOR_READS.with(|count| count.set(count.get() + 1));
+            read_blob(&cas, action).is_some_and(|bytes| chosen(&bytes))
+        });
+    if accepted.is_empty() {
+        return HashSet::new();
+    }
+    let mut objects = rooted_action_objects(store, accepted);
+    for path in rooted_action_objects(store, others) {
+        objects.remove(&path);
+    }
+    objects
+}
+
+/// What decides which object a collection evicts next.
+#[derive(Default)]
+struct EvictionOrder {
+    /// Objects of the results that [`Collector::evicting_first`] chose.
+    first: HashSet<PathBuf>,
+    /// Objects a live checkout can reach.
+    rooted: HashSet<PathBuf>,
+    /// Those of them that the latest build of a live checkout used.
+    latest: HashSet<PathBuf>,
+}
+
+impl EvictionOrder {
+    /// Sort `objects` into the order in which they are evicted.
+    ///
+    /// `false` sorts first, so the chosen objects go before all others. Among
+    /// the chosen and among the others, unrooted objects go before rooted ones,
+    /// rooted ones before those a live checkout's latest build used, and each
+    /// class goes oldest-first. The last class does not rest on access times: a build
+    /// that re-stores an object another build wrote, a use within a day of the
+    /// last recorded one, and a cache restored from an archive all leave the
+    /// time where it was. A store with no records at all roots nothing, and
+    /// this is exactly LRU.
+    fn sort(&self, objects: &mut [Entry]) {
+        objects.sort_by_cached_key(|entry| {
+            (
+                !self.first.contains(&entry.path),
+                self.rooted.contains(&entry.path),
+                self.latest.contains(&entry.path),
+                entry.used,
+            )
+        });
+    }
+
+    /// Whether an object stays while one that goes before it cannot be removed.
+    ///
+    /// A chosen object never does, though a live checkout can reach it: no
+    /// build restores it, so it does not stand behind an unrooted one.
+    fn protects(&self, path: &Path) -> bool {
+        self.rooted.contains(path) && !self.first.contains(path)
+    }
+}
+
+/// Evict objects in `order` without crossing the checkout-protection boundary
+/// when an object that is not protected cannot be removed.
 fn evict_objects(
-    objects: &[Entry],
-    rooted: &HashSet<PathBuf>,
+    objects: &mut [Entry],
+    order: &EvictionOrder,
     mut live_bytes: u64,
     max_bytes: u64,
     mut remove_file: impl FnMut(&Path) -> Result<Removal>,
 ) -> Result<ObjectEvictions> {
+    order.sort(objects);
     let mut outcome = ObjectEvictions::default();
-    let mut blocked_unrooted = false;
+    let mut blocked_unprotected = false;
     for entry in objects {
         if live_bytes <= max_bytes {
             break;
         }
-        let is_rooted = rooted.contains(&entry.path);
-        if is_rooted && blocked_unrooted {
-            // A locked unrooted blob is temporarily part of the irreducible
+        let is_protected = order.protects(&entry.path);
+        if is_protected && blocked_unprotected {
+            // A locked unprotected blob is temporarily part of the irreducible
             // store. Deleting a live checkout's artifacts in its place would
             // invert the protection ordering this collector promises.
             break;
@@ -4065,7 +4204,7 @@ fn evict_objects(
                 outcome.removed_bytes += entry.size;
             }
             Removal::Missing => live_bytes = live_bytes.saturating_sub(entry.size),
-            Removal::Blocked if !is_rooted => blocked_unrooted = true,
+            Removal::Blocked if !is_protected => blocked_unprotected = true,
             Removal::Blocked => {}
         }
     }

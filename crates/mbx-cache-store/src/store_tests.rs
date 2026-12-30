@@ -2193,11 +2193,10 @@ fn a_free_space_sweep_takes_results_left_unexported_too_long() {
         };
 
         let swept = collect(
-            store,
+            &Collector::new(store),
             0,
             false,
             HashSet::new(),
-            SessionRetention::default(),
             PendingExports::KeepRecent { now },
         )
         .unwrap();
@@ -2225,11 +2224,10 @@ fn a_free_space_sweep_keeps_a_group_just_inside_the_limit() {
     let now = SystemTime::now() + PENDING_EXPORT_GRACE - Duration::from_secs(60);
 
     let swept = collect(
-        store,
+        &Collector::new(store),
         0,
         false,
         HashSet::new(),
-        SessionRetention::default(),
         PendingExports::KeepRecent { now },
     )
     .unwrap();
@@ -2653,7 +2651,7 @@ fn a_blocked_unrooted_object_does_not_cost_a_rooted_one() {
     let locked = PathBuf::from("locked-unrooted");
     let removable = PathBuf::from("removable-unrooted");
     let protected = PathBuf::from("rooted");
-    let objects = [&locked, &removable, &protected]
+    let mut objects = [&locked, &removable, &protected]
         .into_iter()
         .map(|path| Entry {
             path: path.clone(),
@@ -2661,10 +2659,13 @@ fn a_blocked_unrooted_object_does_not_cost_a_rooted_one() {
             used: SystemTime::UNIX_EPOCH,
         })
         .collect::<Vec<_>>();
-    let rooted = HashSet::from([protected.clone()]);
+    let order = EvictionOrder {
+        rooted: HashSet::from([protected.clone()]),
+        ..EvictionOrder::default()
+    };
     let mut attempted = Vec::new();
 
-    let outcome = evict_objects(&objects, &rooted, 30, 5, |path| {
+    let outcome = evict_objects(&mut objects, &order, 30, 5, |path| {
         attempted.push(path.to_path_buf());
         Ok(if path == locked {
             Removal::Blocked
@@ -2684,6 +2685,74 @@ fn a_blocked_unrooted_object_does_not_cost_a_rooted_one() {
         },
         "a locked unrooted blob should leave the store over budget before protected objects are evicted"
     );
+}
+
+/// Which objects a collection tries to remove, and in which order, when it
+/// needs more than all of them hold and `blocked` cannot be removed. The names
+/// tell the classes of each object.
+fn removal_attempts(names: &[&str], blocked: &[&str]) -> Vec<String> {
+    let named = |class: &str| {
+        names
+            .iter()
+            .filter(|name| name.split(' ').any(|word| word == class))
+            .map(PathBuf::from)
+            .collect::<HashSet<_>>()
+    };
+    let order = EvictionOrder {
+        first: named("chosen"),
+        rooted: &named("rooted") | &named("latest"),
+        latest: named("latest"),
+    };
+    // Each object is newer than the ones after it, so age alone would give the
+    // opposite order.
+    let mut objects = names
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(seconds, name)| Entry {
+            path: name.into(),
+            size: 10,
+            used: SystemTime::UNIX_EPOCH + Duration::from_secs(seconds as u64),
+        })
+        .collect::<Vec<_>>();
+    let mut attempted = Vec::new();
+    evict_objects(&mut objects, &order, u64::MAX, 0, |path| {
+        let name = path.to_str().unwrap();
+        attempted.push(name.to_string());
+        Ok(if blocked.contains(&name) {
+            Removal::Blocked
+        } else {
+            Removal::Removed
+        })
+    })
+    .unwrap();
+    attempted
+}
+
+const EVERY_CLASS: [&str; 6] = [
+    "chosen",
+    "chosen rooted",
+    "chosen latest",
+    "unrooted",
+    "rooted",
+    "latest",
+];
+
+#[test]
+fn chosen_objects_go_first_and_keep_the_usual_order_among_them() {
+    assert_eq!(removal_attempts(&EVERY_CLASS, &[]), EVERY_CLASS);
+}
+
+#[test]
+fn a_blocked_chosen_object_costs_no_object_a_checkout_needs() {
+    let [unrooted, rooted, latest, spare, ..] = EVERY_CLASS;
+    for blocked in [unrooted, rooted, latest] {
+        assert_eq!(
+            removal_attempts(&EVERY_CLASS, &[blocked]),
+            [unrooted, rooted, latest, spare],
+            "`{blocked}` is blocked"
+        );
+    }
 }
 
 #[test]
@@ -5128,4 +5197,255 @@ fn configured_session_limits_and_live_lock_apply_to_real_and_dry_gc() {
             .removed_session_streams,
         1
     );
+}
+
+/// Publish the result of a unit whose descriptor holds `kind` and `argument`.
+fn store_unit(store: &Path, kind: &str, argument: &str, outputs: &[&CacheDigest]) -> CacheDigest {
+    let outputs = outputs.iter().copied().cloned().collect::<Vec<_>>();
+    // The outputs make the descriptor unique, as the inputs of a real one do.
+    let descriptor = serde_json::json!({
+        "kind": kind,
+        "arguments": [argument],
+        "outputs": outputs,
+    });
+    store_result(store, &descriptor.to_string(), &outputs)
+}
+
+const PROGRAM: &str = "--crate-type=bin";
+const TEST: &str = "--test";
+const LIBRARY: &str = "--crate-type=lib";
+
+/// Stands in for the rule of `mbx`, which has tests of its own.
+fn is_executable(descriptor: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(descriptor).is_ok_and(|descriptor| {
+        descriptor["kind"] == "rustc"
+            && [PROGRAM, TEST].contains(&descriptor["arguments"][0].as_str().unwrap_or_default())
+    })
+}
+
+fn total_bytes(store: &Path) -> u64 {
+    stats(store).unwrap().total_bytes()
+}
+
+#[test]
+fn evicts_chosen_objects_of_the_latest_build_before_an_older_library() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let live = directory.path().join("live");
+    std::fs::create_dir_all(&live).unwrap();
+    let program = store_object(&store, &[1; 4096]);
+    let test = store_object(&store, &[2; 5000]);
+    let library = store_object(&store, &[3; 6000]);
+    let units = [
+        store_unit(&store, "rustc", PROGRAM, &[&program]),
+        store_unit(&store, "rustc", TEST, &[&test]),
+    ];
+    record_build(&store, &"a".repeat(64), &live, &units);
+    // No checkout needs the library, and it is the oldest object.
+    store_unit(&store, "rustc", LIBRARY, &[&library]);
+    age(&store, &library, 2 * DAY);
+    for executable in [&program, &test] {
+        age(&store, executable, DAY);
+    }
+    let budget = total_bytes(&store) - program.size - test.size;
+    let collector = Collector::new(&store).evicting_first(&is_executable);
+
+    let preview = collector.preview(budget).unwrap();
+    let collected = collector.collect(budget).unwrap();
+
+    let cas = LocalCas::new(&store);
+    let left = [&program, &test, &library].map(|digest| cas.find(digest).unwrap().is_some());
+    assert_eq!(left, [false, false, true], "[program, test, library]");
+    assert_eq!(collected.removed_objects, 2);
+    assert_eq!(collected.removed_action_results, 2);
+    assert_eq!(preview, collected, "a preview reports the same objects");
+}
+
+#[test]
+fn an_object_that_a_refused_result_also_names_keeps_its_place() {
+    let refused = |store: &Path, name: &str, shared: &CacheDigest| match name {
+        "library" => {
+            store_unit(store, "rustc", LIBRARY, &[shared]);
+        }
+        "cc" => {
+            store_unit(store, "cc", PROGRAM, &[shared]);
+        }
+        "not a descriptor" => {
+            store_result(store, name, std::slice::from_ref(shared));
+        }
+        // A directory in its place fails the read on every platform.
+        "unreadable descriptor" => {
+            let action = store_result(store, name, std::slice::from_ref(shared));
+            let path = LocalCas::new(store).path_for(&action).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        }
+        _ => unreachable!("{name}"),
+    };
+    for name in ["library", "cc", "not a descriptor", "unreadable descriptor"] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path();
+        let own = store_object(store, &[1; 4096]);
+        let shared = store_object(store, &[2; 5000]);
+        store_unit(store, "rustc", PROGRAM, &[&own, &shared]);
+        refused(store, name, &shared);
+        // The shared object is the older one, so it would be the first of the
+        // chosen objects to go.
+        age(store, &own, DAY);
+        age(store, &shared, 2 * DAY);
+
+        Collector::new(store)
+            .evicting_first(&is_executable)
+            .collect(total_bytes(store) - own.size)
+            .unwrap();
+
+        let cas = LocalCas::new(store);
+        assert!(cas.find(&own).unwrap().is_none(), "{name}");
+        assert!(cas.find(&shared).unwrap().is_some(), "{name}");
+    }
+}
+
+#[test]
+fn a_collection_reads_a_descriptor_for_its_order_only_when_it_evicts() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let program = store_object(store, &[1; 4096]);
+    let library = store_object(store, &[2; 5000]);
+    store_unit(store, "rustc", PROGRAM, &[&program]);
+    store_unit(store, "rustc", LIBRARY, &[&library]);
+    age(store, &program, DAY);
+    age(store, &library, 2 * DAY);
+    let full = total_bytes(store);
+    // The older library is enough for either order to meet this budget.
+    let tight = full - program.size;
+    let removed_and_reads = |outcome: Result<GcOutcome>| {
+        let outcome = outcome.unwrap();
+        (
+            outcome.removed_objects,
+            DESCRIPTOR_READS.with(std::cell::Cell::take),
+        )
+    };
+    let chosen = Collector::new(store).evicting_first(&is_executable);
+
+    assert_eq!(removed_and_reads(chosen.collect(full)), (0, 0));
+    assert_eq!(removed_and_reads(chosen.preview(tight)), (1, 2));
+
+    assert_eq!(
+        removed_and_reads(Collector::new(store).collect(tight)),
+        (1, 0)
+    );
+    let cas = LocalCas::new(store);
+    assert!(cas.find(&program).unwrap().is_some());
+    assert!(
+        cas.find(&library).unwrap().is_none(),
+        "with nothing chosen, the oldest object goes first"
+    );
+}
+
+#[test]
+fn a_free_space_sweep_keeps_a_chosen_object_a_group_has_not_exported() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let workspace = store.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let pending = store_object(store, &[1; 4096]);
+    let spare = store_object(store, &[2; 5000]);
+    let unit = store_unit(store, "rustc", PROGRAM, &[&pending]);
+    record_build_in_group(
+        store,
+        &"4".repeat(64),
+        &workspace,
+        &[unit],
+        Some("github-run-42/programs"),
+    );
+    store_unit(store, "rustc", PROGRAM, &[&spare]);
+
+    let swept = Collector::new(store)
+        .evicting_first(&is_executable)
+        .collect_for_free_space(0)
+        .unwrap();
+
+    let cas = LocalCas::new(store);
+    assert!(cas.find(&spare).unwrap().is_none());
+    assert!(cas.find(&pending).unwrap().is_some());
+    assert!(swept.kept_export_objects > 0);
+}
+
+#[test]
+fn a_free_space_sweep_with_nothing_to_evict_reads_no_descriptor_for_its_order() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let (action, _, _) = pending_export(store, "github-run-42/held-store");
+    let sweep = || {
+        DESCRIPTOR_READS.with(std::cell::Cell::take);
+        let swept = Collector::new(store)
+            .evicting_first(&is_executable)
+            .collect_for_free_space(0)
+            .unwrap();
+        (
+            swept.export_result_unreadable,
+            swept.collected.removed_objects,
+            DESCRIPTOR_READS.with(std::cell::Cell::take),
+        )
+    };
+
+    let with_a_spare_object = sweep();
+    // The spare object is gone, so the export needs each object that is left.
+    let all_held = sweep();
+    let program = store_object(store, &[1; 4096]);
+    store_unit(store, "rustc", PROGRAM, &[&program]);
+    // A directory in its place fails the read on every platform.
+    let record = LocalActionCache::new(store).path_for(&action).unwrap();
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir(&record).unwrap();
+    let unreadable = sweep();
+
+    assert_eq!(
+        [with_a_spare_object, all_held, unreadable],
+        [(false, 1, 1), (false, 0, 0), (true, 0, 0)],
+        "(export result unreadable, removed objects, descriptor reads)"
+    );
+}
+
+#[test]
+fn choosing_what_goes_first_does_not_count_as_a_use() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let program = store_object(store, &[1; 4096]);
+    store_unit(store, "rustc", PROGRAM, &[&program]);
+    let library = store_object(store, b"library");
+    let action = store_unit(store, "rustc", LIBRARY, &[&library]);
+    let metadata = store_object(
+        store,
+        &serde_json::to_vec(&serde_json::json!({ "stdout": library, "stderr": library })).unwrap(),
+    );
+    let actions = LocalActionCache::new(store);
+    let mut result = actions.find(&action).unwrap().unwrap();
+    result.metadata = Some(metadata.clone());
+    std::fs::remove_file(actions.path_for(&action).unwrap()).unwrap();
+    actions.store(&result).unwrap();
+    // Old enough that `relatime` refreshes the access time on a read.
+    let read = [action, metadata, result.output_root.unwrap()];
+    for digest in &read {
+        age(store, digest, 2 * DAY);
+    }
+    let cas = LocalCas::new(store);
+    let used = || {
+        read.each_ref().map(|digest| {
+            let metadata = std::fs::metadata(cas.path_for(digest).unwrap()).unwrap();
+            crate::filetime_compat::accessed(&metadata)
+        })
+    };
+    let before = used();
+
+    let outcome = Collector::new(store)
+        .evicting_first(&is_executable)
+        .preview(total_bytes(store) - program.size)
+        .unwrap();
+
+    assert!(
+        outcome.removed_objects > 0,
+        "the sweep looked at each result"
+    );
+    assert_eq!(used(), before, "[descriptor, metadata, output tree]");
 }

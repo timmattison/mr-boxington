@@ -23,6 +23,7 @@ fn combined_budget_respects_component_caps_and_occupied_reserves() {
         target_precedence: Default::default(),
         min_free: None,
         max_growth_bytes: None,
+        evict_executables_first: false,
     };
 
     assert_eq!(target_budget(&retention, 70, 10), Some(20));
@@ -227,6 +228,7 @@ fn always_short() -> RetentionSettings {
         min_free: Some(crate::config::MinFree::Bytes(u64::MAX / 2)),
         max_growth_bytes: None,
         target_precedence: Default::default(),
+        evict_executables_first: false,
     }
 }
 

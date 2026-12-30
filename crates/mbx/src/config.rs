@@ -578,10 +578,13 @@ pub(crate) struct RawConfig {
     /// Off by default. mbx then links each test harness, program, example, and
     /// benchmark again in each target directory, and the store has more space
     /// for libraries. These files are large, and most of them change with each
-    /// edit, so few builds can restore one. An executable that an earlier build
-    /// stored stays until `mbx gc` evicts it. Proc macros and build scripts are
+    /// edit, so few builds can restore one. Proc macros and build scripts are
     /// not affected: they obey only `cache_links`. Compilations that link
     /// nothing, which is what `cargo check` and Clippy run, stay cached.
+    ///
+    /// An executable that an earlier build stored stays until `mbx gc` or an
+    /// automatic sweep has to evict objects. These executables then go before
+    /// every other object, also when the latest build of a checkout used them.
     ///
     /// This setting has an effect only while `cache_links` is on. It then covers
     /// a WebAssembly program or test too. With `cache_links` off, mbx stores a
@@ -1494,6 +1497,10 @@ pub(crate) struct RetentionSettings {
     /// Free space the cache's disks may lose after a collection before the
     /// next automatic sweep is brought forward; `None` waits for the interval.
     pub max_growth_bytes: Option<u64>,
+    /// Whether the store gives up test binaries and executables before each
+    /// other object, because no build looks them up. See
+    /// [`looks_up_executables`].
+    pub evict_executables_first: bool,
 }
 
 impl RetentionSettings {
@@ -1593,12 +1600,17 @@ pub(crate) struct CliSettings {
 }
 
 impl CliSettings {
-    /// Whether a build asks the cache for test binaries and executables. With
-    /// `cache_links` off or not supported, mbx still looks up WebAssembly
-    /// programs, so `cache_executables` then has no effect.
+    /// [`looks_up_executables`] with these settings.
     pub(crate) fn looks_up_executables(&self) -> bool {
-        self.cache_executables || !(self.cache_links && crate::session::cache_links_supported())
+        looks_up_executables(self.cache_links, self.cache_executables)
     }
+}
+
+/// Whether a build asks the cache for test binaries and executables. With
+/// `cache_links` off or not supported, mbx still looks up WebAssembly
+/// programs, so `cache_executables` then has no effect.
+fn looks_up_executables(cache_links: bool, cache_executables: bool) -> bool {
+    cache_executables || !(cache_links && crate::session::cache_links_supported())
 }
 
 /// Matches the declared defaults: a derived `Default` would silence the savings
@@ -1728,6 +1740,7 @@ impl Default for RetentionSettings {
             min_free: None,
             // Off for the same reason: so does how much its disk has filled.
             max_growth_bytes: None,
+            evict_executables_first: !looks_up_executables(true, DEFAULT_CACHE_EXECUTABLES),
         }
     }
 }
@@ -2006,6 +2019,7 @@ impl Config {
                     parse_optional_byte_size(value).wrap_err(Invalid("gc.max_growth_size"))?
                 }
             },
+            evict_executables_first: !looks_up_executables(raw.cache_links, raw.cache_executables),
         };
         let mode = raw.remote.mode.parse().wrap_err(Invalid("remote.mode"))?;
         let s3_conditional_writes = raw
@@ -2725,6 +2739,34 @@ mod tests {
             assert_eq!(
                 settings.looks_up_executables(),
                 expected,
+                "cache_links={cache_links} cache_executables={cache_executables}"
+            );
+        }
+    }
+
+    #[test]
+    fn collection_gives_up_executables_first_only_when_no_build_looks_them_up() {
+        assert_eq!(
+            RetentionSettings::default().evict_executables_first,
+            !CliSettings::default().looks_up_executables()
+        );
+        let supported = crate::session::cache_links_supported();
+        for (cache_links, cache_executables, expected) in [
+            ("1", "1", false),
+            ("1", "0", supported),
+            ("0", "1", false),
+            ("0", "0", false),
+        ] {
+            let (_, settings) = configured_for_cli(
+                None,
+                &[
+                    ("MBX_CACHE_LINKS", cache_links),
+                    ("MBX_CACHE_EXECUTABLES", cache_executables),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                settings.retention.evict_executables_first, expected,
                 "cache_links={cache_links} cache_executables={cache_executables}"
             );
         }
