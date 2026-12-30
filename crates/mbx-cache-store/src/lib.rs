@@ -2792,6 +2792,7 @@ fn collect(
         }
         let order = EvictionOrder {
             first: evict_first
+                .filter(|_| !objects.is_empty())
                 .map(|chosen| chosen_objects(store, &results, chosen))
                 .unwrap_or_default(),
             rooted,
