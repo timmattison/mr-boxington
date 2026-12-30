@@ -2599,6 +2599,8 @@ type DanglingReadHook = Box<dyn FnMut(&Path)>;
 #[cfg(test)]
 thread_local! {
     static ACTION_RECORD_CLAIMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many descriptors collections read to choose what goes first.
+    static DESCRIPTOR_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Runs after collection finds a record dangling and before it claims it.
     static AFTER_DANGLING_READ: std::cell::RefCell<Option<DanglingReadHook>> =
         const { std::cell::RefCell::new(None) };
@@ -4109,7 +4111,11 @@ fn chosen_objects(store: &Path, results: &[Entry], chosen: &DescriptorFilter) ->
     let (accepted, others): (Vec<_>, Vec<_>) = results
         .iter()
         .filter_map(|entry| addressed_digest(store, &entry.path, true))
-        .partition(|action| read_descriptor(&cas, action).is_some_and(|bytes| chosen(&bytes)));
+        .partition(|action| {
+            #[cfg(test)]
+            DESCRIPTOR_READS.with(|count| count.set(count.get() + 1));
+            read_descriptor(&cas, action).is_some_and(|bytes| chosen(&bytes))
+        });
     if accepted.is_empty() {
         return HashSet::new();
     }
@@ -4159,8 +4165,11 @@ impl EvictionOrder {
     }
 
     /// Whether an object stays while one that goes before it cannot be removed.
+    ///
+    /// A chosen object never does, though a live checkout can reach it: no
+    /// build restores it, so it does not stand behind an unrooted one.
     fn protects(&self, path: &Path) -> bool {
-        self.rooted.contains(path)
+        self.rooted.contains(path) && !self.first.contains(path)
     }
 }
 

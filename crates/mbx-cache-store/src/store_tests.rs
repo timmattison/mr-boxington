@@ -5304,3 +5304,69 @@ fn an_object_that_a_refused_result_also_names_keeps_its_place() {
         assert!(cas.find(&shared).unwrap().is_some(), "{name}");
     }
 }
+
+#[test]
+fn a_collection_reads_a_descriptor_for_its_order_only_when_it_evicts() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let program = store_object(store, &[1; 4096]);
+    let library = store_object(store, &[2; 5000]);
+    store_unit(store, "rustc", PROGRAM, &[&program]);
+    store_unit(store, "rustc", LIBRARY, &[&library]);
+    age(store, &program, DAY);
+    age(store, &library, 2 * DAY);
+    let full = total_bytes(store);
+    // The older library is enough for either order to meet this budget.
+    let tight = full - program.size;
+    let removed_and_reads = |outcome: Result<GcOutcome>| {
+        let outcome = outcome.unwrap();
+        (
+            outcome.removed_objects,
+            DESCRIPTOR_READS.with(std::cell::Cell::take),
+        )
+    };
+    let chosen = Collector::new(store).evicting_first(&is_executable);
+
+    assert_eq!(removed_and_reads(chosen.collect(full)), (0, 0));
+    assert_eq!(removed_and_reads(chosen.preview(tight)), (1, 2));
+
+    assert_eq!(
+        removed_and_reads(Collector::new(store).collect(tight)),
+        (1, 0)
+    );
+    let cas = LocalCas::new(store);
+    assert!(cas.find(&program).unwrap().is_some());
+    assert!(
+        cas.find(&library).unwrap().is_none(),
+        "with nothing chosen, the oldest object goes first"
+    );
+}
+
+#[test]
+fn a_free_space_sweep_keeps_a_chosen_object_a_group_has_not_exported() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let workspace = store.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let pending = store_object(store, &[1; 4096]);
+    let spare = store_object(store, &[2; 5000]);
+    let unit = store_unit(store, "rustc", PROGRAM, &[&pending]);
+    record_build_in_group(
+        store,
+        &"4".repeat(64),
+        &workspace,
+        &[unit],
+        Some("github-run-42/programs"),
+    );
+    store_unit(store, "rustc", PROGRAM, &[&spare]);
+
+    let swept = Collector::new(store)
+        .evicting_first(&is_executable)
+        .collect_for_free_space(0)
+        .unwrap();
+
+    let cas = LocalCas::new(store);
+    assert!(cas.find(&spare).unwrap().is_none());
+    assert!(cas.find(&pending).unwrap().is_some());
+    assert!(swept.kept_export_objects > 0);
+}
