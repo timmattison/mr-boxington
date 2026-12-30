@@ -46,6 +46,8 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
       - name: Test benchmark driver
         run: python3 -m unittest discover -s benchmarks -p 'test_*.py'
+      - name: Test runner selection
+        run: python3 scripts/test-ci-runners.py
       # Bans, licenses, and sources are policy over the manifests, so they always
       # gate. The advisory database changes on its own, so a PR is held to it only
       # when it touches the dependency graph; the daily advisories workflow
