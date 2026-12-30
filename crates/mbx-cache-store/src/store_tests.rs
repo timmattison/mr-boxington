@@ -2687,6 +2687,74 @@ fn a_blocked_unrooted_object_does_not_cost_a_rooted_one() {
     );
 }
 
+/// Which objects a collection tries to remove, and in which order, when it
+/// needs more than all of them hold and `blocked` cannot be removed. The names
+/// tell the classes of each object.
+fn removal_attempts(names: &[&str], blocked: &[&str]) -> Vec<String> {
+    let named = |class: &str| {
+        names
+            .iter()
+            .filter(|name| name.split(' ').any(|word| word == class))
+            .map(PathBuf::from)
+            .collect::<HashSet<_>>()
+    };
+    let order = EvictionOrder {
+        first: named("chosen"),
+        rooted: &named("rooted") | &named("latest"),
+        latest: named("latest"),
+    };
+    // Each object is newer than the ones after it, so age alone would give the
+    // opposite order.
+    let mut objects = names
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(seconds, name)| Entry {
+            path: name.into(),
+            size: 10,
+            used: SystemTime::UNIX_EPOCH + Duration::from_secs(seconds as u64),
+        })
+        .collect::<Vec<_>>();
+    let mut attempted = Vec::new();
+    evict_objects(&mut objects, &order, u64::MAX, 0, |path| {
+        let name = path.to_str().unwrap();
+        attempted.push(name.to_string());
+        Ok(if blocked.contains(&name) {
+            Removal::Blocked
+        } else {
+            Removal::Removed
+        })
+    })
+    .unwrap();
+    attempted
+}
+
+const EVERY_CLASS: [&str; 6] = [
+    "chosen",
+    "chosen rooted",
+    "chosen latest",
+    "unrooted",
+    "rooted",
+    "latest",
+];
+
+#[test]
+fn chosen_objects_go_first_and_keep_the_usual_order_among_them() {
+    assert_eq!(removal_attempts(&EVERY_CLASS, &[]), EVERY_CLASS);
+}
+
+#[test]
+fn a_blocked_chosen_object_costs_no_object_a_checkout_needs() {
+    let [unrooted, rooted, latest, spare, ..] = EVERY_CLASS;
+    for blocked in [unrooted, rooted, latest] {
+        assert_eq!(
+            removal_attempts(&EVERY_CLASS, &[blocked]),
+            [unrooted, rooted, latest, spare],
+            "`{blocked}` is blocked"
+        );
+    }
+}
+
 #[test]
 fn drops_an_action_result_whose_descriptor_blob_is_gone() {
     let directory = tempfile::tempdir().unwrap();
