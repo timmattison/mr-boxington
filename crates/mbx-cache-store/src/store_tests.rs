@@ -2193,11 +2193,10 @@ fn a_free_space_sweep_takes_results_left_unexported_too_long() {
         };
 
         let swept = collect(
-            store,
+            &Collector::new(store),
             0,
             false,
             HashSet::new(),
-            SessionRetention::default(),
             PendingExports::KeepRecent { now },
         )
         .unwrap();
@@ -2225,11 +2224,10 @@ fn a_free_space_sweep_keeps_a_group_just_inside_the_limit() {
     let now = SystemTime::now() + PENDING_EXPORT_GRACE - Duration::from_secs(60);
 
     let swept = collect(
-        store,
+        &Collector::new(store),
         0,
         false,
         HashSet::new(),
-        SessionRetention::default(),
         PendingExports::KeepRecent { now },
     )
     .unwrap();
@@ -2653,7 +2651,7 @@ fn a_blocked_unrooted_object_does_not_cost_a_rooted_one() {
     let locked = PathBuf::from("locked-unrooted");
     let removable = PathBuf::from("removable-unrooted");
     let protected = PathBuf::from("rooted");
-    let objects = [&locked, &removable, &protected]
+    let mut objects = [&locked, &removable, &protected]
         .into_iter()
         .map(|path| Entry {
             path: path.clone(),
@@ -2661,10 +2659,13 @@ fn a_blocked_unrooted_object_does_not_cost_a_rooted_one() {
             used: SystemTime::UNIX_EPOCH,
         })
         .collect::<Vec<_>>();
-    let rooted = HashSet::from([protected.clone()]);
+    let order = EvictionOrder {
+        rooted: HashSet::from([protected.clone()]),
+        ..EvictionOrder::default()
+    };
     let mut attempted = Vec::new();
 
-    let outcome = evict_objects(&objects, &rooted, 30, 5, |path| {
+    let outcome = evict_objects(&mut objects, &order, 30, 5, |path| {
         attempted.push(path.to_path_buf());
         Ok(if path == locked {
             Removal::Blocked
