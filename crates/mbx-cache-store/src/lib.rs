@@ -2680,7 +2680,7 @@ fn collect(
     let Collector {
         store,
         sessions,
-        evict_first: _,
+        evict_first,
     } = *collector;
     // Taken before the store is listed and held until eviction is over, so a
     // grouped build either is seen here or starts once nothing listed below
@@ -2788,7 +2788,13 @@ fn collect(
                 });
             }
         }
-        let order = EvictionOrder { rooted, latest };
+        let order = EvictionOrder {
+            first: evict_first
+                .map(|chosen| chosen_objects(store, &results, chosen))
+                .unwrap_or_default(),
+            rooted,
+            latest,
+        };
         let evicted = evict_objects(&mut objects, &order, live_bytes, max_bytes, |path| {
             if dry_run {
                 virtually_removed.insert(path.to_path_buf());
@@ -3275,7 +3281,7 @@ fn names_compiler(wanted: &str, version: &str) -> bool {
 
 /// The compiler version a rustc action descriptor was keyed under.
 fn rustc_version_of(cas: &LocalCas, action: &CacheDigest) -> Option<String> {
-    let bytes = mbx_cache_core::read_untouched(&cas.path_for(action).ok()?).ok()?;
+    let bytes = read_descriptor(cas, action)?;
     let descriptor: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     if descriptor.get("kind")?.as_str()? != "rustc" {
         return None;
@@ -4093,9 +4099,27 @@ struct ObjectEvictions {
     remaining_bytes: u64,
 }
 
+/// The CAS paths of the results in `results` that `chosen` accepts by the bytes
+/// of their action descriptors.
+fn chosen_objects(store: &Path, results: &[Entry], chosen: &DescriptorFilter) -> HashSet<PathBuf> {
+    let cas = LocalCas::new(store);
+    let accepted = results
+        .iter()
+        .filter_map(|entry| addressed_digest(store, &entry.path, true))
+        .filter(|action| read_descriptor(&cas, action).is_some_and(|bytes| chosen(&bytes)));
+    rooted_action_objects(store, accepted)
+}
+
+/// The bytes of an action descriptor, read without counting as a use of it.
+fn read_descriptor(cas: &LocalCas, action: &CacheDigest) -> Option<Vec<u8>> {
+    mbx_cache_core::read_untouched(&cas.path_for(action).ok()?).ok()
+}
+
 /// What decides which object a collection evicts next.
 #[derive(Default)]
 struct EvictionOrder {
+    /// Objects of the results that [`Collector::evicting_first`] chose.
+    first: HashSet<PathBuf>,
     /// Objects a live checkout can reach.
     rooted: HashSet<PathBuf>,
     /// Those of them that the latest build of a live checkout used.
@@ -4105,9 +4129,10 @@ struct EvictionOrder {
 impl EvictionOrder {
     /// Sort `objects` into the order in which they are evicted.
     ///
-    /// `false` sorts first, so unrooted objects go before rooted ones, rooted
-    /// ones before those a live checkout's latest build used, and each class
-    /// goes oldest-first. The last class does not rest on access times: a build
+    /// `false` sorts first, so the chosen objects go before all others. Among
+    /// the chosen and among the others, unrooted objects go before rooted ones,
+    /// rooted ones before those a live checkout's latest build used, and each
+    /// class goes oldest-first. The last class does not rest on access times: a build
     /// that re-stores an object another build wrote, a use within a day of the
     /// last recorded one, and a cache restored from an archive all leave the
     /// time where it was. A store with no records at all roots nothing, and
@@ -4115,6 +4140,7 @@ impl EvictionOrder {
     fn sort(&self, objects: &mut [Entry]) {
         objects.sort_by_cached_key(|entry| {
             (
+                !self.first.contains(&entry.path),
                 self.rooted.contains(&entry.path),
                 self.latest.contains(&entry.path),
                 entry.used,
