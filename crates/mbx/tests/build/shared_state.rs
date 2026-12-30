@@ -1728,14 +1728,14 @@ fn verification_turns_shared_incremental_off() {
 
 /// Enough of an S3 bucket on loopback for mbx's remote cache: objects read
 /// with GET and written with PUT, honoring the conditional write headers.
-struct Bucket {
+pub(super) struct Bucket {
     endpoint: String,
     objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     writes: Arc<AtomicUsize>,
 }
 
 impl Bucket {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address: SocketAddr = listener.local_addr().unwrap();
         let objects = Arc::new(Mutex::new(BTreeMap::new()));
@@ -1755,7 +1755,7 @@ impl Bucket {
     }
 
     /// Settings reaching this bucket in `mode`, with `extra` on top.
-    fn settings<'a>(
+    pub(super) fn settings<'a>(
         &'a self,
         mode: &'a str,
         extra: &[(&'a str, &'a str)],

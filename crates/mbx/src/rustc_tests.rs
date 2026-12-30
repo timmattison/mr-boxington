@@ -2597,6 +2597,7 @@ fn an_executable_is_a_linked_program_or_test() {
         ("build_scripts", &["--crate-type=bin", "--emit=link"]),
         // `harness = false`: Cargo names no crate type.
         ("plain", &["--cfg", "test", "--emit=dep-info,link"]),
+        ("plain", &["--cfg=test", "--emit=dep-info,link"]),
     ] {
         assert!(links(name, arguments), "{name}: {arguments:?}");
     }
@@ -2629,6 +2630,7 @@ fn an_executable_is_a_linked_program_or_test() {
         ("app", &["--crate-type=bin", "--emit=dep-info,metadata"]),
         ("app", &["--test", "--emit=dep-info,metadata"]),
         ("plain", &["--cfg", "test", "--emit=dep-info,metadata"]),
+        ("plain", &["--cfg=test", "--emit=dep-info,metadata"]),
         // Cargo asks what a program is called and compiles none.
         ("___", &["--crate-type=bin", "--print=file-names"]),
     ] {

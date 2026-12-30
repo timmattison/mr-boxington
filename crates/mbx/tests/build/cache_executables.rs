@@ -1,6 +1,7 @@
 //! `cache_executables`: test binaries and executables stay out of the store,
 //! while proc macros and build scripts obey only `cache_links`.
 
+use super::shared_state::Bucket;
 use super::*;
 
 const SETTING: &str = "cache_executables";
@@ -605,4 +606,87 @@ fn explain_and_analyze_show_that_the_setting_kept_an_executable_out() {
     let analyzed = report(&["analyze"]);
     assert!(analyzed.contains(REASON), "{analyzed}");
     assert!(analyzed.contains(SETTING), "{analyzed}");
+}
+
+/// The libraries that a build of every target left in `project`.
+fn linked_libraries(project: &Path) -> Vec<PathBuf> {
+    let found = find_files(&project.join("target/debug"), |path| {
+        path.extension()
+            .is_some_and(|extension| extension == "rlib")
+    });
+    assert!(!found.is_empty(), "the build should link the library");
+    found
+}
+
+/// Run `mbx prefetch` for `project` into `store`. The command returns after
+/// its downloads.
+fn prefetch(project: &Path, store: &Path, settings: &[(&str, &str)]) {
+    let reports = tempfile::tempdir().unwrap();
+    let output = isolated_cargo_command(
+        mbx_command(),
+        project,
+        store,
+        &reports.path().join("report.json"),
+        &["prefetch", "build", "--all-targets"],
+        settings,
+    )
+    .output()
+    .expect("mbx should run");
+    assert!(
+        output.status.success(),
+        "`mbx prefetch` failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A machine that stores executables records a prediction for each of them. A
+/// machine that does not look them up must not download them.
+#[test]
+fn a_prefetch_leaves_out_executables_that_a_build_does_not_look_up() {
+    let bucket = Bucket::start();
+    let project = tempfile::tempdir().unwrap();
+    let seeded = tempfile::tempdir().unwrap();
+    let reader = tempfile::tempdir().unwrap();
+    let control = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_every_kind(project.path());
+    cargo_with_command(
+        mbx_command(),
+        project.path(),
+        seeded.path(),
+        &reports.path().join("seed.json"),
+        &EVERY_TARGET,
+        &bucket.settings("read-write", &[(VARIABLE, "1")]),
+    );
+    let executables = linked_executables(project.path());
+    let libraries = linked_libraries(project.path());
+
+    prefetch(
+        project.path(),
+        reader.path(),
+        &bucket.settings("read-only", &[(VARIABLE, "0")]),
+    );
+    assert_eq!(
+        stored(reader.path(), &executables),
+        Vec::<&PathBuf>::new(),
+        "the prefetch should download no executable"
+    );
+    assert_eq!(
+        stored(reader.path(), &libraries),
+        libraries.iter().collect::<Vec<_>>(),
+        "the prefetch should download the library"
+    );
+
+    // The bucket holds each executable, and a prefetch can download it.
+    prefetch(
+        project.path(),
+        control.path(),
+        &bucket.settings("read-only", &[(VARIABLE, "1")]),
+    );
+    assert_eq!(
+        stored(control.path(), &executables),
+        executables.iter().collect::<Vec<_>>(),
+        "with the setting on, the prefetch should download each executable"
+    );
 }
