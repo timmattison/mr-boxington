@@ -5192,3 +5192,47 @@ fn evicts_chosen_objects_of_the_latest_build_before_an_older_library() {
     assert_eq!(collected.removed_action_results, 2);
     assert_eq!(preview, collected, "a preview reports the same objects");
 }
+
+#[test]
+fn an_object_that_a_refused_result_also_names_keeps_its_place() {
+    let refused = |store: &Path, name: &str, shared: &CacheDigest| match name {
+        "library" => {
+            store_unit(store, "rustc", LIBRARY, &[shared]);
+        }
+        "cc" => {
+            store_unit(store, "cc", PROGRAM, &[shared]);
+        }
+        "not a descriptor" => {
+            store_result(store, name, std::slice::from_ref(shared));
+        }
+        // A directory in its place fails the read on every platform.
+        "unreadable descriptor" => {
+            let action = store_result(store, name, std::slice::from_ref(shared));
+            let path = LocalCas::new(store).path_for(&action).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        }
+        _ => unreachable!("{name}"),
+    };
+    for name in ["library", "cc", "not a descriptor", "unreadable descriptor"] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path();
+        let own = store_object(store, &[1; 4096]);
+        let shared = store_object(store, &[2; 5000]);
+        store_unit(store, "rustc", PROGRAM, &[&own, &shared]);
+        refused(store, name, &shared);
+        // The shared object is the older one, so it would be the first of the
+        // chosen objects to go.
+        age(store, &own, DAY);
+        age(store, &shared, 2 * DAY);
+
+        Collector::new(store)
+            .evicting_first(&is_executable)
+            .collect(total_bytes(store) - own.size)
+            .unwrap();
+
+        let cas = LocalCas::new(store);
+        assert!(cas.find(&own).unwrap().is_none(), "{name}");
+        assert!(cas.find(&shared).unwrap().is_some(), "{name}");
+    }
+}
