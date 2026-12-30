@@ -17,7 +17,7 @@ pub struct CompileMetadata {
     pub unit_kind: Option<String>,
     /// Why a compilation ran without a cache lookup: `private-dependency`,
     /// `eager`, `unshareable-key`, `hot-reuse`, `prediction-error`,
-    /// `no-prediction`, or `other`.
+    /// `no-prediction`, `executables-not-cached`, or `other`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_reason: Option<String>,
     /// Crates whose private artifacts this unit links, sorted, at most four.

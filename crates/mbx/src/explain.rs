@@ -1354,6 +1354,9 @@ pub(crate) fn guidance(kind: &str) -> &'static str {
         "unsupported-crate-type" => {
             "This linked artifact type is outside mbx's current cacheability tier. Compilations that link nothing -- what `cargo check` and clippy run -- are cached whatever their crate type, and native test binaries and executables are cached where the linker can be identified. Dynamic libraries and proc macros still link normally."
         }
+        "executables-not-cached" => {
+            "Expected while `cache_executables` is off: test binaries and executables are linked again in each checkout and stay out of the store. `mbx settings set cache_executables true` (or `MBX_CACHE_EXECUTABLES=1`) caches them."
+        }
         "ambiguous-output-name" => {
             "This output is named like a library but is a program, so mbx cannot tell which permissions to restore it with."
         }
