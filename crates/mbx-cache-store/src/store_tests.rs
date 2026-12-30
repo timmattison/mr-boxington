@@ -5130,3 +5130,65 @@ fn configured_session_limits_and_live_lock_apply_to_real_and_dry_gc() {
         1
     );
 }
+
+/// Publish the result of a unit whose descriptor holds `kind` and `argument`.
+fn store_unit(store: &Path, kind: &str, argument: &str, outputs: &[&CacheDigest]) -> CacheDigest {
+    let outputs = outputs.iter().copied().cloned().collect::<Vec<_>>();
+    // The outputs make the descriptor unique, as the inputs of a real one do.
+    let descriptor = serde_json::json!({
+        "kind": kind,
+        "arguments": [argument],
+        "outputs": outputs,
+    });
+    store_result(store, &descriptor.to_string(), &outputs)
+}
+
+const PROGRAM: &str = "--crate-type=bin";
+const TEST: &str = "--test";
+const LIBRARY: &str = "--crate-type=lib";
+
+/// Stands in for the rule of `mbx`, which has tests of its own.
+fn is_executable(descriptor: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(descriptor).is_ok_and(|descriptor| {
+        descriptor["kind"] == "rustc"
+            && [PROGRAM, TEST].contains(&descriptor["arguments"][0].as_str().unwrap_or_default())
+    })
+}
+
+fn total_bytes(store: &Path) -> u64 {
+    stats(store).unwrap().total_bytes()
+}
+
+#[test]
+fn evicts_chosen_objects_of_the_latest_build_before_an_older_library() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let live = directory.path().join("live");
+    std::fs::create_dir_all(&live).unwrap();
+    let program = store_object(&store, &[1; 4096]);
+    let test = store_object(&store, &[2; 5000]);
+    let library = store_object(&store, &[3; 6000]);
+    let units = [
+        store_unit(&store, "rustc", PROGRAM, &[&program]),
+        store_unit(&store, "rustc", TEST, &[&test]),
+    ];
+    record_build(&store, &"a".repeat(64), &live, &units);
+    // No checkout needs the library, and it is the oldest object.
+    store_unit(&store, "rustc", LIBRARY, &[&library]);
+    age(&store, &library, 2 * DAY);
+    for executable in [&program, &test] {
+        age(&store, executable, DAY);
+    }
+    let budget = total_bytes(&store) - program.size - test.size;
+    let collector = Collector::new(&store).evicting_first(&is_executable);
+
+    let preview = collector.preview(budget).unwrap();
+    let collected = collector.collect(budget).unwrap();
+
+    let cas = LocalCas::new(&store);
+    let left = [&program, &test, &library].map(|digest| cas.find(digest).unwrap().is_some());
+    assert_eq!(left, [false, false, true], "[program, test, library]");
+    assert_eq!(collected.removed_objects, 2);
+    assert_eq!(collected.removed_action_results, 2);
+    assert_eq!(preview, collected, "a preview reports the same objects");
+}

@@ -2268,7 +2268,12 @@ pub fn gc_dry_run_with_sessions(
 pub struct Collector<'a> {
     store: &'a Path,
     sessions: SessionRetention,
+    evict_first: Option<&'a DescriptorFilter>,
 }
+
+/// Chooses results by the bytes of their action descriptors. See
+/// [`Collector::evicting_first`].
+pub type DescriptorFilter = dyn Fn(&[u8]) -> bool;
 
 impl<'a> Collector<'a> {
     /// Collect `store` with the default rules.
@@ -2276,6 +2281,7 @@ impl<'a> Collector<'a> {
         Self {
             store,
             sessions: SessionRetention::default(),
+            evict_first: None,
         }
     }
 
@@ -2283,6 +2289,21 @@ impl<'a> Collector<'a> {
     #[must_use]
     pub fn with_sessions(mut self, sessions: SessionRetention) -> Self {
         self.sessions = sessions;
+        self
+    }
+
+    /// Evict the objects of the results that `chosen` accepts before each
+    /// other object, also when a live checkout or its latest build can reach
+    /// them.
+    ///
+    /// This is for results that no build restores any more. An object that a
+    /// result `chosen` refuses also names keeps its usual place, and so does
+    /// one of a result whose descriptor cannot be read. Only the order changes:
+    /// a collection still stops at its budget. It reads the descriptors only
+    /// when it has something to evict.
+    #[must_use]
+    pub fn evicting_first(mut self, chosen: &'a DescriptorFilter) -> Self {
+        self.evict_first = Some(chosen);
         self
     }
 
@@ -2656,7 +2677,11 @@ fn collect(
     already_removed: HashSet<PathBuf>,
     pending: PendingExports,
 ) -> Result<FreeSpaceOutcome> {
-    let Collector { store, sessions } = *collector;
+    let Collector {
+        store,
+        sessions,
+        evict_first: _,
+    } = *collector;
     // Taken before the store is listed and held until eviction is over, so a
     // grouped build either is seen here or starts once nothing listed below
     // can still be removed under it.
