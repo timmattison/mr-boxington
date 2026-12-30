@@ -304,10 +304,13 @@ The usual causes, roughly in the order they show up:
   compile incrementally, those compilations bypass the cache, and the changed
   artifacts make crates above them miss too. See
   [Cargo incremental mode](/incremental#cargo-incremental-mode).
-- A link could not be described. Native executables, tests, and proc macros
-  are cached on Linux, macOS, and Windows, and self-contained WebAssembly
-  targets everywhere, but native links with custom or unmodeled inputs still
-  run. A rebuilt dylib can also change the keys of its downstream crates.
+- Test binaries and executables are not cached. With `cache_executables` off,
+  each of them is linked again in each target directory, and `mbx explain`
+  gives the reason `executables-not-cached`. See
+  [Test binaries and executables](/limits#test-binaries-and-executables).
+- A link could not be described. mbx can cache native links on Linux, macOS,
+  and Windows, and self-contained WebAssembly links everywhere, but native
+  links with custom or unmodeled inputs still run. A rebuilt dylib can also change the keys of its downstream crates.
   `mbx explain` reports why the link bypassed. See
   [Native linking is cached only where the linker can be described](/limits#native-linking-is-cached-only-where-the-linker-can-be-described).
 - The inputs differ. A different toolchain, feature set, profile, or

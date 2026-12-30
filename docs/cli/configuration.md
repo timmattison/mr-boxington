@@ -90,6 +90,18 @@ Cache directory, which holds the store and private incremental state.
 
 Managed targets (`target.root`) and compiler shims (`shims_dir`) live inside it unless configured elsewhere. NFS is unsupported for local build storage.
 
+### `cache_executables`
+
+- **Type:** `bool`
+- **Default:** `false`
+- **Set with:** `MBX_CACHE_EXECUTABLES`
+
+Keep test binaries and executables in the store.
+
+Off by default. mbx then links each test harness, program, example, and benchmark again in each target directory, and the store has more space for libraries. These files are large, and most of them change with each edit, so few builds can restore one. An executable that an earlier build stored stays until `mbx gc` evicts it. Proc macros and build scripts are not affected: they obey only `cache_links`. Compilations that link nothing, which is what `cargo check` and Clippy run, stay cached.
+
+This setting has an effect only while `cache_links` is on. It covers a WebAssembly program too.
+
 ### `cache_links`
 
 - **Type:** `bool`
@@ -98,6 +110,8 @@ Managed targets (`target.root`) and compiler shims (`shims_dir`) live inside it 
 - **Set with:** `MBX_CACHE_LINKS`
 
 Cache natively linked test binaries, executables, and proc macros.
+
+Test binaries and executables also need `cache_executables`.
 
 On Linux, `cdylib`s are cached too. Only links for the host qualify: a binary, test, or `cdylib` built with an explicit `--target`, including one set by `build.target`, still links normally even when it names the host triple. The built-in WebAssembly targets are cached regardless of this setting. On macOS this also passes ld64 `-oso_prefix` so a debug-info link's debug map stops naming this checkout, which is what lets the link cache. Supported on Linux, macOS, and Windows; a link mbx cannot describe exactly still links normally.
 

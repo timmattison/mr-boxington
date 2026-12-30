@@ -555,6 +555,8 @@ pub(crate) struct RawConfig {
     savings: String,
     /// Cache natively linked test binaries, executables, and proc macros.
     ///
+    /// Test binaries and executables also need `cache_executables`.
+    ///
     /// On Linux, `cdylib`s are cached too. Only links for the host qualify: a
     /// binary, test, or `cdylib` built with an explicit `--target`, including
     /// one set by `build.target`, still links normally even when it names the
