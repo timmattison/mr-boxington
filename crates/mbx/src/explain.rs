@@ -1529,6 +1529,16 @@ mod tests {
         }
     }
 
+    /// Two settings decide which links are cached, and one of them is off by
+    /// default, so the advice names both instead of promising a cached link.
+    #[test]
+    fn the_advice_for_a_crate_type_names_the_settings_of_the_cached_links() {
+        let advice = guidance("unsupported-crate-type");
+        for setting in ["`cache_links`", "`cache_executables`"] {
+            assert!(advice.contains(setting), "{advice}");
+        }
+    }
+
     /// The setting is the whole answer, so a replay has nothing to add to it.
     #[test]
     fn an_executable_kept_out_of_the_store_needs_the_setting_and_no_replay() {
