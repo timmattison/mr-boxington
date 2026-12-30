@@ -689,6 +689,20 @@ fn leased(root: &Path, digest: &str, prune: bool) -> std::io::Result<bool> {
     Ok(false)
 }
 
+/// Name `tree` by its content, as [`stabilize`] does, or `None` when it holds
+/// something that cannot be described, such as a symlink.
+pub(crate) fn content_digest(tree: &Path) -> Result<Option<CacheDigest>> {
+    let mut manifest = Vec::new();
+    let described = describe_tree(
+        tree,
+        Path::new(""),
+        &mut manifest,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )?;
+    Ok(described.then(|| CacheDigest::blake3(&manifest)))
+}
+
 /// Describe a tree in an order and form that two copies of the same bytes
 /// share: relative paths with `/` separators, the executable bit, and each
 /// file's content digest. Returns `false` for a tree that cannot be copied.

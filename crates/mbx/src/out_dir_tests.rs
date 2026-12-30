@@ -1399,3 +1399,28 @@ fn a_listed_pipe_is_not_opened() {
         Ok([false, true])
     );
 }
+
+#[test]
+fn a_tree_is_named_by_its_content_wherever_it_is() {
+    let digest = |files: &[(&str, &[u8])]| {
+        let tree = tempfile::tempdir().unwrap();
+        write_tree(tree.path(), files);
+        content_digest(tree.path()).unwrap().unwrap()
+    };
+    let files: [(&str, &[u8]); 2] = [("blob", b"a"), ("nested/generated.rs", b"")];
+    assert_eq!(digest(&files), digest(&files));
+    assert_ne!(digest(&files), digest(&[("blob", b"b"), files[1]]));
+    assert_ne!(digest(&files), digest(&[("blot", b"a"), files[1]]));
+    assert_ne!(digest(&files), digest(&files[..1]));
+    let absent = tempfile::tempdir().unwrap().path().join("absent");
+    assert!(content_digest(&absent).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tree_with_a_symlink_has_no_content_digest() {
+    let tree = tempfile::tempdir().unwrap();
+    write_tree(tree.path(), &[("blob", b"a")]);
+    std::os::unix::fs::symlink("blob", tree.path().join("link")).unwrap();
+    assert_eq!(content_digest(tree.path()).unwrap(), None);
+}

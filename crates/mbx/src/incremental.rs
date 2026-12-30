@@ -52,7 +52,7 @@ enum Emptied {
     Age,
     /// Collected because the disk was short of `gc.min_free_size`.
     Disk,
-    /// Discarded after a compile, because it could hide a changed file.
+    /// Discarded, because it could hide a changed file.
     Discarded,
     /// Discarded because rustc failed when it started from it.
     Failing,
@@ -87,6 +87,9 @@ impl Emptied {
     }
 }
 
+/// Names the generated tree a unit's state was made from. The file is in the
+/// unit's own directory, so that it goes when the state goes.
+const TREE_RECORD: &str = "out-dir";
 const EMPTIED_EXTENSION_PREFIX: &str = "emptied-";
 /// A removal explains an empty start for this long.
 const EMPTIED_MARKER_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
@@ -1541,6 +1544,29 @@ pub(crate) fn remove_finished_sessions(unit: &Path) -> Result<()> {
 /// [`remove_finished_sessions`] for state that rustc fails with.
 pub(crate) fn remove_failing_sessions(unit: &Path) -> Result<()> {
     remove_sessions(unit, Emptied::Failing)
+}
+
+/// Keep the state of `unit` only if it was made from the generated tree that
+/// `tree` names by its content, or without one for `None`. From now on, the
+/// state of the unit is state made from that tree.
+///
+/// Fails when state from another tree may still be there for a compiler to
+/// start from.
+pub(crate) fn keep_only_state_of(unit: &Path, tree: Option<&CacheDigest>) -> Result<()> {
+    let record = unit.join(TREE_RECORD);
+    let tree = tree.map(CacheDigest::key).unwrap_or_default();
+    match std::fs::read(&record) {
+        Ok(recorded) if recorded == tree.as_bytes() => return Ok(()),
+        // State with no record is state from before mbx wrote one, or of a unit
+        // that has no generated tree.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && tree.is_empty() => {
+            return Ok(());
+        }
+        _ => {}
+    }
+    // In this order, an interruption leaves a record that still disagrees.
+    remove_finished_sessions(unit)?;
+    std::fs::write(&record, tree).wrap_err_with(|| format!("could not write {}", record.display()))
 }
 
 fn remove_sessions(unit: &Path, why: Emptied) -> Result<()> {
@@ -3014,6 +3040,31 @@ mod tests {
         // Nothing left, and a unit that never was, are both fine.
         remove_finished_sessions(&unit).unwrap();
         remove_finished_sessions(&checkout.path().join("absent")).unwrap();
+    }
+
+    #[test]
+    fn state_is_kept_only_for_the_generated_tree_it_was_made_from() {
+        let [first, second] = [b"first", b"other"].map(|tree| CacheDigest::blake3(tree));
+        let checkout = tempfile::tempdir().unwrap();
+        for (name, before, after, kept) in [
+            ("same", Some(&first), Some(&first), true),
+            ("changed", Some(&first), Some(&second), false),
+            ("gone", Some(&first), None, false),
+            ("never", None, None, true),
+            // An older mbx left state and did not say what it was made from.
+            ("unknown", None, Some(&first), false),
+        ] {
+            let unit = unit_with_sessions(checkout.path(), name, &[]);
+            std::fs::create_dir_all(&unit).unwrap();
+            keep_only_state_of(&unit, before).unwrap();
+            unit_with_sessions(checkout.path(), name, &[("s-1-a-old", 1)]);
+            keep_only_state_of(&unit, after).unwrap();
+            assert_eq!(holds_finished_session(&unit), kept, "{name}");
+            // State made after the change is for the new tree.
+            unit_with_sessions(checkout.path(), name, &[("s-2-b-new", 2)]);
+            keep_only_state_of(&unit, after).unwrap();
+            assert!(holds_finished_session(&unit), "{name}");
+        }
     }
 
     #[cfg(unix)]

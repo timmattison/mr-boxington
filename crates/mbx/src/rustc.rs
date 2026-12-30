@@ -3354,6 +3354,32 @@ fn discard_hiding_state(directory: &Path) {
     }
 }
 
+/// Whether a compilation in Cargo's own `OUT_DIR` can start from the state in
+/// `directory`, once state made from other generated files is gone.
+///
+/// A file that only an assembler reads has the same path before and after the
+/// build script writes it again, and it may be a dependency's macro that names
+/// it, so nothing about the crate itself says that its state hides the change.
+/// A tree that cannot be described may have changed too.
+fn state_fits_out_dir(directory: &Path) -> bool {
+    let kept = (|| {
+        let tree = match std::env::var_os("OUT_DIR") {
+            None => None,
+            Some(out_dir) => match crate::out_dir::content_digest(Path::new(&out_dir))? {
+                None => return Ok(false),
+                tree => tree,
+            },
+        };
+        incremental::keep_only_state_of(directory, tree.as_ref()).map(|()| true)
+    })();
+    kept.unwrap_or_else(|error: eyre::Report| {
+        session::report_shim_debug(&format!(
+            "compiling without incremental state, which may be from another OUT_DIR: {error:#}"
+        ));
+        false
+    })
+}
+
 /// [`discard_hiding_state`] of a unit that was refused without a
 /// [`LearnedPlan`] that looked at its state.
 fn discard_unit_hiding_state(compilation: &Compilation<'_>) {
@@ -3881,7 +3907,8 @@ impl Bypass {
 ///
 /// A `staticlib`, `cdylib`, or `dylib` bypasses the cache before any learned
 /// plan exists, and so does any unit whose native link cannot be described,
-/// such as a test binary linked against an SDK mbx cannot identify. mbx has
+/// such as a test binary linked against an SDK mbx cannot identify, and any
+/// executable that `cache_executables` keeps out of the store. mbx has
 /// already told Cargo not to compile incrementally, so such a crate would
 /// otherwise recompile from scratch on every edit. It
 /// never restores from the store, so settled sources have nothing to lose by
@@ -3920,11 +3947,11 @@ pub(crate) fn bypassed_library_incremental_flag(
 }
 
 /// Whether a bypassed unit is one private incremental state is kept for:
-/// an uncacheable library, or any unit but a build script whose link alone
-/// kept it out of the cache.
+/// an uncacheable library, or any unit but a build script whose link alone, or
+/// whose kind alone, kept it out of the cache.
 fn bypassed_unit_keeps_incremental_state(arguments: &[OsString], bypass: Bypass) -> bool {
     session::compiles_an_uncacheable_library(arguments)
-        || (bypass == Bypass::LinkOnly
+        || (matches!(bypass, Bypass::LinkOnly | Bypass::Executable)
             && session::crate_name_argument(arguments).is_some_and(|name| {
                 !(session::is_cargo_build_script(&name)
                     && session::compiles_only_a_binary(arguments))
@@ -3986,7 +4013,9 @@ pub(crate) fn bypassed_library_incremental(
         discard_hiding_state(&directory);
         return None;
     }
-    if incremental_state_exceeds_backstop(&directory, session::incremental_budget()) {
+    if incremental_state_exceeds_backstop(&directory, session::incremental_budget())
+        || !state_fits_out_dir(&directory)
+    {
         return None;
     }
     Some((directory, state))

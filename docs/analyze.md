@@ -106,7 +106,7 @@ Each compilation in the [session history](/tui#recording) records why, as
 | `collected-size` | Collection removed it to meet the size budget. | `gc.incremental_max_size`, or `gc.max_total_size` when set |
 | `collected-age` | Collection removed it because the unit had not been used for long enough. | `gc.incremental_max_age` |
 | `collected-disk` | Collection removed it because the disk was short of free space, and the size budget alone would have kept it. | `gc.min_free_size`, or free up the disk |
-| `discarded` | mbx removed it after a compilation because it could have hidden a changed file. | |
+| `discarded` | mbx removed it because it could have hidden a changed file. | |
 | `rustc-failed` | mbx removed it because rustc crashed, or could not link or archive the crate, when it started from it. | |
 
 The reason is what happened last. If a compilation fails after a collection,
