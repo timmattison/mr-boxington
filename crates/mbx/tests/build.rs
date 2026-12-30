@@ -67,6 +67,8 @@ impl Drop for BuildChildGuard {
 
 #[path = "build/baseline_state.rs"]
 mod baseline_state;
+#[path = "build/cache_executables.rs"]
+mod cache_executables;
 #[path = "build/out_dir_state.rs"]
 mod out_dir_state;
 #[cfg(unix)]
