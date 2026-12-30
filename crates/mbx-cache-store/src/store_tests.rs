@@ -5370,3 +5370,46 @@ fn a_free_space_sweep_keeps_a_chosen_object_a_group_has_not_exported() {
     assert!(cas.find(&pending).unwrap().is_some());
     assert!(swept.kept_export_objects > 0);
 }
+
+#[test]
+fn choosing_what_goes_first_does_not_count_as_a_use() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let program = store_object(store, &[1; 4096]);
+    store_unit(store, "rustc", PROGRAM, &[&program]);
+    let library = store_object(store, b"library");
+    let action = store_unit(store, "rustc", LIBRARY, &[&library]);
+    let metadata = store_object(
+        store,
+        &serde_json::to_vec(&serde_json::json!({ "stdout": library, "stderr": library })).unwrap(),
+    );
+    let actions = LocalActionCache::new(store);
+    let mut result = actions.find(&action).unwrap().unwrap();
+    result.metadata = Some(metadata.clone());
+    std::fs::remove_file(actions.path_for(&action).unwrap()).unwrap();
+    actions.store(&result).unwrap();
+    // Old enough that `relatime` refreshes the access time on a read.
+    let read = [action, metadata, result.output_root.unwrap()];
+    for digest in &read {
+        age(store, digest, 2 * DAY);
+    }
+    let cas = LocalCas::new(store);
+    let used = || {
+        read.each_ref().map(|digest| {
+            let metadata = std::fs::metadata(cas.path_for(digest).unwrap()).unwrap();
+            crate::filetime_compat::accessed(&metadata)
+        })
+    };
+    let before = used();
+
+    let outcome = Collector::new(store)
+        .evicting_first(&is_executable)
+        .preview(total_bytes(store) - program.size)
+        .unwrap();
+
+    assert!(
+        outcome.removed_objects > 0,
+        "the sweep looked at each result"
+    );
+    assert_eq!(used(), before, "[descriptor, metadata, output tree]");
+}
