@@ -4099,15 +4099,25 @@ struct ObjectEvictions {
     remaining_bytes: u64,
 }
 
-/// The CAS paths of the results in `results` that `chosen` accepts by the bytes
-/// of their action descriptors.
+/// The CAS paths that the results `chosen` accepts name, less those that
+/// another result names too.
+///
+/// A result whose descriptor cannot be read is not accepted. As everywhere in
+/// ranking, a result whose own record cannot be read names nothing.
 fn chosen_objects(store: &Path, results: &[Entry], chosen: &DescriptorFilter) -> HashSet<PathBuf> {
     let cas = LocalCas::new(store);
-    let accepted = results
+    let (accepted, others): (Vec<_>, Vec<_>) = results
         .iter()
         .filter_map(|entry| addressed_digest(store, &entry.path, true))
-        .filter(|action| read_descriptor(&cas, action).is_some_and(|bytes| chosen(&bytes)));
-    rooted_action_objects(store, accepted)
+        .partition(|action| read_descriptor(&cas, action).is_some_and(|bytes| chosen(&bytes)));
+    if accepted.is_empty() {
+        return HashSet::new();
+    }
+    let mut objects = rooted_action_objects(store, accepted);
+    for path in rooted_action_objects(store, others) {
+        objects.remove(&path);
+    }
+    objects
 }
 
 /// The bytes of an action descriptor, read without counting as a use of it.
