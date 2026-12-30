@@ -452,3 +452,36 @@ fn a_check_of_programs_and_tests_stays_cached_with_the_setting_off() {
         assert_eq!(unit.outcome, "hit", "{unit:?} in {second:#?}");
     }
 }
+
+/// The setting takes a program out of the store, and with it the incremental
+/// state that mbx learns to keep for a stored one. mbx told Cargo not to compile
+/// incrementally, so without state of its own each edit would compile the whole
+/// crate again.
+#[test]
+fn an_edited_program_starts_from_its_own_state_with_the_setting_off() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    let settings = [(VARIABLE, "0")];
+    for (index, number) in [1, 2].into_iter().enumerate() {
+        std::fs::write(
+            project.path().join("src/main.rs"),
+            format!("fn main() {{\n    println!(\"{{}}\", fixture::double({number}));\n}}\n"),
+        )
+        .unwrap();
+        build_with(
+            project.path(),
+            store.path(),
+            &reports.path().join(format!("{index}.json")),
+            &settings,
+        );
+    }
+    assert_eq!(
+        bypassed_incremental_states(store.path()),
+        [
+            ("cold".to_string(), Some("no-earlier-state".to_string())),
+            ("existing".to_string(), None),
+        ]
+    );
+}

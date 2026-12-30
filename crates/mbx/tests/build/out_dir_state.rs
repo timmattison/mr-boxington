@@ -95,6 +95,55 @@ fn a_program_keeps_its_state_when_its_build_script_writes_something_else() {
     );
 }
 
+/// A program that `cache_executables` keeps out of the store compiles in
+/// Cargo's own `OUT_DIR`, whose path says nothing about its content. Its state
+/// is good for one content only.
+#[test]
+fn a_program_kept_out_of_the_store_has_state_for_one_generated_tree() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let project = project.path();
+    let build = |name: &str| {
+        let report = reports.path().join(format!("{name}.json"));
+        build_with(
+            project,
+            store.path(),
+            &report,
+            &[(support::CACHE_EXECUTABLES, "0")],
+        );
+    };
+    write_versioned_program(project);
+    build("first");
+    assert_eq!(run(project, "versioned"), "14");
+
+    // The build script does not run again, so the tree stays the same.
+    edit_program(project, 1);
+    build("edit");
+    assert_eq!(run(project, "versioned"), "15");
+    assert!(reused_objects(store.path(), "versioned") > 0);
+
+    edit_program(project, 2);
+    std::fs::write(project.join("version.txt"), "2").unwrap();
+    build("commit");
+    assert_eq!(run(project, "versioned"), "16");
+
+    edit_program(project, 3);
+    build("edit again");
+    assert_eq!(run(project, "versioned"), "17");
+
+    let found = |source: &str, reason: Option<&str>| (source.into(), reason.map(str::to_string));
+    assert_eq!(
+        bypassed_incremental_states(store.path()),
+        [
+            found("cold", Some("no-earlier-state")),
+            found("existing", None),
+            found("cold", Some("discarded")),
+            found("existing", None),
+        ]
+    );
+}
+
 /// The same program restores in a second checkout whose generated tree is the
 /// same.
 #[test]
@@ -177,8 +226,24 @@ struct Embedded {
 ))]
 const MODULE: &str = "#[macro_use] mod blob_path;";
 
+/// The ways in which mbx compiles a program with incremental state: one whose
+/// executable it stores, one whose executable `cache_executables` keeps out of
+/// the store, and one whose link it cannot describe.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const COMPILATIONS: [(&str, &[(&str, &str)]); 3] = [
+    ("stored", &[(support::CACHE_EXECUTABLES, "1")]),
+    ("kept out", &[(support::CACHE_EXECUTABLES, "0")]),
+    (
+        "link not described",
+        &[(support::CACHE_EXECUTABLES, "1"), ("RUSTFLAGS", "-Crpath")],
+    ),
+];
+
 /// rustc does not track what `.incbin` reads. However the program names the
-/// file, a new one must reach the binary.
+/// file, and however mbx compiles it, a new file must reach the binary.
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -256,23 +321,30 @@ fn a_file_only_the_assembler_reads_is_never_stale() {
     let stale: Vec<_> = std::thread::scope(|scope| {
         let checks: Vec<_> = cases
             .iter()
-            .map(|embedded| scope.spawn(|| stale_builds(embedded)))
+            .flat_map(|embedded| COMPILATIONS.map(|compilation| (embedded, compilation)))
+            .map(|(embedded, (compilation, settings))| {
+                let builds = scope.spawn(|| stale_builds(embedded, settings));
+                (compilation, builds)
+            })
             .collect();
         checks
             .into_iter()
-            .flat_map(|check| check.join().unwrap())
+            .flat_map(|(compilation, builds)| {
+                let builds = builds.join().unwrap();
+                builds.into_iter().map(move |build| (compilation, build))
+            })
             .collect()
     });
     assert!(stale.is_empty(), "the old file was embedded: {stale:?}");
 }
 
-/// Builds the program after each change to the file, and returns what those
-/// printed that did not hold the new one.
+/// Builds the program with `compilation` after each change to the file, and
+/// returns what those printed that did not hold the new one.
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn stale_builds(embedded: &Embedded) -> Vec<(&'static str, String)> {
+fn stale_builds(embedded: &Embedded, compilation: &[(&str, &str)]) -> Vec<(&'static str, String)> {
     let Embedded {
         script,
         path,
@@ -364,7 +436,7 @@ fn stale_builds(embedded: &Embedded) -> Vec<(&'static str, String)> {
             project,
             store.path(),
             &reports.path().join(format!("{index}.json")),
-            settings,
+            &[compilation, settings].concat(),
         );
         let printed = run(project, "embeds");
         if printed != format!("{blob}{index}") {
