@@ -384,7 +384,7 @@ pub fn run() -> Result<ExitCode> {
         Commands::Stats(args) => stats::run(&config, args, settings.savings),
         Commands::Prefetch(args) => {
             let _selection = shim::prepare_explicit_cargo()?;
-            prefetch::run(&config, settings.events_max_size, &args.cargo_args)
+            prefetch::run(&config, &settings, &args.cargo_args)
         }
         Commands::Exec(args) => exec::run(&config, &settings, &args),
         Commands::Reserve(args) => reserve::run(&config, args),

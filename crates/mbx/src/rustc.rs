@@ -3266,9 +3266,10 @@ fn compiles_a_program(arguments: &[OsString]) -> bool {
     session::compiles_only_a_binary(arguments)
         || arguments.iter().any(|argument| argument == "--test")
         || (!names_crate_type
-            && arguments
-                .windows(2)
-                .any(|pair| pair[0] == "--cfg" && pair[1] == "test"))
+            && (arguments.iter().any(|argument| argument == "--cfg=test")
+                || arguments
+                    .windows(2)
+                    .any(|pair| pair[0] == "--cfg" && pair[1] == "test")))
 }
 
 /// The files a compilation read, by its dep-info, or `None` without a readable
@@ -4717,6 +4718,25 @@ pub(crate) fn links_an_executable(arguments: &[OsString], crate_name: &str) -> b
             // Cargo names no crate type for a target with `harness = false`.
             None => compiles_a_program(arguments),
         }
+}
+
+/// Whether an action descriptor that the store holds is for a test binary or
+/// an executable, by [`links_an_executable`]. A descriptor that does not parse
+/// as one of rustc is for neither.
+pub(crate) fn describes_an_executable(descriptor: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Described {
+        kind: String,
+        arguments: Vec<String>,
+    }
+    serde_json::from_slice::<Described>(descriptor).is_ok_and(|described| {
+        let arguments: Vec<OsString> = described.arguments.into_iter().map(Into::into).collect();
+        described.kind == "rustc"
+            && links_an_executable(
+                &arguments,
+                &session::crate_name_argument(&arguments).unwrap_or_default(),
+            )
+    })
 }
 
 /// A record this version cannot read is treated as no record: the cost is one

@@ -524,6 +524,7 @@ impl CacheAgent {
                 &mut lost,
             )
             .await;
+        let actions = self.wanted_prefetch_actions(actions, &verified);
 
         let mut next = BTreeMap::new();
         let mut pending_directories = BTreeMap::new();
@@ -673,6 +674,24 @@ impl CacheAgent {
                 ),
             }
         }
+    }
+
+    /// The actions whose outputs the prefetch filter wants. An action whose
+    /// descriptor cannot be read stays, so that validation reports it.
+    fn wanted_prefetch_actions(
+        &self,
+        mut actions: Vec<PrefetchedAction>,
+        verified: &BTreeMap<CacheDigest, PathBuf>,
+    ) -> Vec<PrefetchedAction> {
+        if let Some(filter) = &self.prefetch_filter {
+            actions.retain(|action| {
+                verified
+                    .get(&action.result.action)
+                    .and_then(|path| std::fs::read(path).ok())
+                    .is_none_or(|descriptor| filter(&action.adapter, &descriptor))
+            });
+        }
+        actions
     }
 
     pub(super) async fn flush_prefetch_digest_batch(

@@ -4038,3 +4038,45 @@ fn an_artifact_is_heard_only_when_its_notification_was_sent() {
     assert!(!Heard::Lines(b"warning: unused".to_vec()).an_artifact(notification));
     assert!(Heard::Lines(notification.to_vec()).an_artifact(b"warning: unused"));
 }
+
+/// The descriptor spells each flag and its value as one argument.
+#[test]
+fn a_descriptor_of_a_program_or_test_describes_an_executable() {
+    let describes = |kind: &str, name: &str, arguments: &[&str]| {
+        let mut all = vec![format!("--crate-name={name}")];
+        all.extend(arguments.iter().map(|argument| argument.to_string()));
+        let descriptor = serde_json::json!({ "kind": kind, "arguments": all });
+        describes_an_executable(&serde_json::to_vec(&descriptor).unwrap())
+    };
+    for arguments in [
+        &["--crate-type=bin", "--emit=dep-info,link"][..],
+        &["--test", "--emit=dep-info,link"],
+        &["--cfg=test", "--emit=dep-info,link"],
+    ] {
+        assert!(describes("rustc", "app", arguments), "{arguments:?}");
+    }
+    for (kind, name, arguments) in [
+        (
+            "rustc",
+            "app",
+            &["--crate-type=lib", "--emit=dep-info,link"][..],
+        ),
+        (
+            "rustc",
+            "derive",
+            &["--crate-type=proc-macro", "--emit=dep-info,link"],
+        ),
+        (
+            "rustc",
+            "build_script_build",
+            &["--crate-type=bin", "--emit=dep-info,link"],
+        ),
+        ("cc", "app", &["--crate-type=bin", "--emit=dep-info,link"]),
+    ] {
+        assert!(
+            !describes(kind, name, arguments),
+            "{kind} {name}: {arguments:?}"
+        );
+    }
+    assert!(!describes_an_executable(b"--test"));
+}

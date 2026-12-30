@@ -382,6 +382,7 @@ impl CacheSession {
             session_dir,
             config,
             Some(crate::config::DEFAULT_EVENTS_MAX_SIZE),
+            crate::config::DEFAULT_CACHE_EXECUTABLES,
         )
         .await
     }
@@ -395,6 +396,7 @@ impl CacheSession {
         session_dir: &Path,
         config: &Config,
         events_max_size: Option<u64>,
+        prefetch_executables: bool,
     ) -> Result<Self> {
         Self::start_with_jobs(
             session_dir,
@@ -402,6 +404,7 @@ impl CacheSession {
             None,
             events_max_size,
             SweepTriggers::default(),
+            prefetch_executables,
         )
         .await
     }
@@ -413,19 +416,30 @@ impl CacheSession {
         events_max_size: Option<u64>,
         sweep_triggers: SweepTriggers,
     ) -> Result<Self> {
-        Self::start_with_jobs(session_dir, config, None, events_max_size, sweep_triggers).await
+        Self::start_with_jobs(
+            session_dir,
+            config,
+            None,
+            events_max_size,
+            sweep_triggers,
+            crate::config::DEFAULT_CACHE_EXECUTABLES,
+        )
+        .await
     }
 
     /// Start a session whose Cargo jobserver limits compiler concurrency.
     ///
     /// `events_max_size` bounds the row-level history the build records;
     /// `None` records all of it. The counters it reports are unaffected.
+    /// `prefetch_executables` tells whether a prefetch downloads test binaries
+    /// and executables, which is of use only to a build that looks them up.
     pub(crate) async fn start_with_jobs(
         session_dir: &Path,
         config: &Config,
         cargo_jobs: Option<u64>,
         events_max_size: Option<u64>,
         sweep_triggers: SweepTriggers,
+        prefetch_executables: bool,
     ) -> Result<Self> {
         let session_shims = install_session_shims(session_dir, &config.shims_dir)?;
         let (shim, rustdoc_shim) = (session_shims.rustc, session_shims.rustdoc);
@@ -470,6 +484,15 @@ impl CacheSession {
         let agent = match &events {
             Some(events) => agent.with_observer(Arc::new(events.clone())),
             None => agent,
+        };
+        // A manifest keeps the predictions of clients that cached executables,
+        // so the prefetch decides by what each action is.
+        let agent = if prefetch_executables {
+            agent
+        } else {
+            agent.with_prefetch_filter(|adapter, descriptor| {
+                adapter != "rustc" || !crate::rustc::describes_an_executable(descriptor)
+            })
         };
         // A shim that needs the build's predictions is the one that waits for
         // the manifest; the probes cargo runs first only report bypasses.

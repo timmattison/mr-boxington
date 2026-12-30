@@ -613,6 +613,7 @@ fn cargo_with_settings_bypass_log_and_roots(
             cargo_jobs,
             settings.events_max_size,
             settings.retention.sweep_triggers(),
+            settings.looks_up_executables(),
         )
             .await
         {

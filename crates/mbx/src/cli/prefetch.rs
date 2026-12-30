@@ -1,5 +1,5 @@
 use super::cargo::resolve_roots;
-use crate::config::Config;
+use crate::config::{CliSettings, Config};
 use crate::session::CacheSession;
 use bytesize::ByteSize;
 use eyre::Result;
@@ -19,7 +19,7 @@ pub(super) struct PrefetchArgs {
 
 pub(super) fn run(
     config: &Config,
-    events_max_size: Option<u64>,
+    settings: &CliSettings,
     arguments: &[String],
 ) -> Result<ExitCode> {
     validate_prefetch_config(config)?;
@@ -32,9 +32,13 @@ pub(super) fn run(
         .enable_all()
         .build()?;
     let stats = runtime.block_on(async {
-        let session =
-            CacheSession::start_with_events_limit(session_dir.path(), config, events_max_size)
-                .await?;
+        let session = CacheSession::start_with_events_limit(
+            session_dir.path(),
+            config,
+            settings.events_max_size,
+            settings.looks_up_executables(),
+        )
+        .await?;
         session.prefetch(&roots.workspace_root, arguments).await?;
         session.finish().await
     })?;

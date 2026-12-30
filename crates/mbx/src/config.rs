@@ -1592,6 +1592,15 @@ pub(crate) struct CliSettings {
     pub events_max_size: Option<u64>,
 }
 
+impl CliSettings {
+    /// Whether a build asks the cache for test binaries and executables. With
+    /// `cache_links` off or not supported, mbx still looks up WebAssembly
+    /// programs, so `cache_executables` then has no effect.
+    pub(crate) fn looks_up_executables(&self) -> bool {
+        self.cache_executables || !(self.cache_links && crate::session::cache_links_supported())
+    }
+}
+
 /// Matches the declared defaults: a derived `Default` would silence the savings
 /// line, which is the opposite of what an unconfigured machine should get.
 impl Default for CliSettings {
@@ -2698,6 +2707,28 @@ mod tests {
     /// The disk size the tests below resolve scaled budgets against, so an
     /// assertion describes the scaling rule rather than the disk running it.
     const TEST_DISK: u64 = 400 * GIB;
+    #[test]
+    fn a_build_looks_up_executables_unless_only_that_setting_keeps_them_out() {
+        let supported = crate::session::cache_links_supported();
+        for (cache_links, cache_executables, expected) in [
+            (true, true, true),
+            (true, false, !supported),
+            (false, true, true),
+            (false, false, true),
+        ] {
+            let settings = CliSettings {
+                cache_links,
+                cache_executables,
+                ..CliSettings::default()
+            };
+            assert_eq!(
+                settings.looks_up_executables(),
+                expected,
+                "cache_links={cache_links} cache_executables={cache_executables}"
+            );
+        }
+    }
+
     const CACHE_ROOT_EMPTY_TEST_CHILD: &str = "MBX_CONFIG_TEST_CACHE_ROOT_EMPTY_CHILD";
 
     #[cfg(unix)]
