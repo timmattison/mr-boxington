@@ -1208,8 +1208,10 @@ impl CacheAgent {
     ///
     /// The filter is called with the adapter name and the bytes of the action
     /// descriptor, which the prefetch downloads before the outputs. A result
-    /// of `false` leaves the outputs remote. A build that looks the action up
-    /// still restores it. Without a filter, a prefetch downloads each action.
+    /// of `false` leaves the outputs remote. The descriptor stays in the local
+    /// store, so later prefetches do not ask the remote for that action. A
+    /// build that looks the action up still restores it. Without a filter, a
+    /// prefetch downloads each action.
     #[must_use]
     pub fn with_prefetch_filter(
         mut self,

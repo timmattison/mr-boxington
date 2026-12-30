@@ -258,7 +258,9 @@ impl CacheAgent {
         self.stats.prefetch_runs.fetch_add(1, Ordering::Relaxed);
         // Runs for different prefetch groups overlap; count that time once.
         let _timer = self.stats.prefetch_duration.start();
-        let actions = select_prefetch_actions(predictions);
+        let actions = select_prefetch_actions(
+            predictions.filter(|prediction| self.looks_up_prediction(prediction)),
+        );
         // One request per predicted action is the bulk of a prefetch's latency on
         // a large workspace, so ask for them together where the server allows it.
         match self.prefetch_action_batches(&actions).await {
@@ -490,7 +492,7 @@ impl CacheAgent {
         self.prefetch_resolved_actions_inner(actions).boxed()
     }
 
-    pub(super) async fn prefetch_resolved_actions_inner(&self, actions: Vec<PrefetchedAction>) {
+    pub(super) async fn prefetch_resolved_actions_inner(&self, mut actions: Vec<PrefetchedAction>) {
         let Some(remote) = self.remote.as_deref() else {
             return;
         };
@@ -524,7 +526,10 @@ impl CacheAgent {
                 &mut lost,
             )
             .await;
-        let actions = self.wanted_prefetch_actions(actions, &verified);
+        actions.retain(|action| {
+            let descriptor = verified.get(&action.result.action);
+            self.wants_prefetch(&action.adapter, descriptor.map(PathBuf::as_path))
+        });
 
         let mut next = BTreeMap::new();
         let mut pending_directories = BTreeMap::new();
@@ -676,22 +681,32 @@ impl CacheAgent {
         }
     }
 
-    /// The actions whose outputs the prefetch filter wants. An action whose
-    /// descriptor cannot be read stays, so that validation reports it.
-    fn wanted_prefetch_actions(
-        &self,
-        mut actions: Vec<PrefetchedAction>,
-        verified: &BTreeMap<CacheDigest, PathBuf>,
-    ) -> Vec<PrefetchedAction> {
-        if let Some(filter) = &self.prefetch_filter {
-            actions.retain(|action| {
-                verified
-                    .get(&action.result.action)
-                    .and_then(|path| std::fs::read(path).ok())
-                    .is_none_or(|descriptor| filter(&action.adapter, &descriptor))
-            });
-        }
-        actions
+    /// Whether a prefetch looks up a predicted action. An earlier prefetch
+    /// keeps the descriptor of an action that the filter refuses, but no
+    /// result. That descriptor answers here, so later sessions do not ask the
+    /// remote again. A local result needs no lookup, so its descriptor, which
+    /// can be large, is not read.
+    fn looks_up_prediction(&self, prediction: &ActionPrediction) -> bool {
+        self.prefetch_filter.is_none()
+            || self.action_is_staged(&prediction.action)
+            || self.wants_prefetch(
+                &prediction.adapter,
+                self.find_verified_blob(&prediction.action)
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+            )
+    }
+
+    /// Whether the prefetch filter wants the outputs of an action. One whose
+    /// descriptor is not local or cannot be read is wanted, so that the
+    /// prefetch downloads the descriptor or validation reports it.
+    fn wants_prefetch(&self, adapter: &str, descriptor: Option<&Path>) -> bool {
+        self.prefetch_filter.as_ref().is_none_or(|filter| {
+            descriptor
+                .and_then(|path| std::fs::read(path).ok())
+                .is_none_or(|descriptor| filter(adapter, &descriptor))
+        })
     }
 
     pub(super) async fn flush_prefetch_digest_batch(
