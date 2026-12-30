@@ -156,6 +156,11 @@ enum Commands {
     /// locks, and explicitly kept targets stay, so a disk filled by something
     /// else can remain short.
     ///
+    /// Objects that no live checkout needs are evicted first, and objects that
+    /// the latest build of a live checkout used are evicted last. While
+    /// `cache_executables` is off, stored test binaries and executables go
+    /// before all of them, because no build restores them.
+    ///
     /// An evicted object is rebuilt when a build needs it again.
     Gc(gc::GcArgs),
     /// Inspect and manage the local cache.

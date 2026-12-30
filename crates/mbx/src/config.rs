@@ -578,10 +578,13 @@ pub(crate) struct RawConfig {
     /// Off by default. mbx then links each test harness, program, example, and
     /// benchmark again in each target directory, and the store has more space
     /// for libraries. These files are large, and most of them change with each
-    /// edit, so few builds can restore one. An executable that an earlier build
-    /// stored stays until `mbx gc` evicts it. Proc macros and build scripts are
+    /// edit, so few builds can restore one. Proc macros and build scripts are
     /// not affected: they obey only `cache_links`. Compilations that link
     /// nothing, which is what `cargo check` and Clippy run, stay cached.
+    ///
+    /// An executable that an earlier build stored stays until `mbx gc` or an
+    /// automatic sweep has to evict objects. These executables then go before
+    /// every other object, also when the latest build of a checkout used them.
     ///
     /// This setting has an effect only while `cache_links` is on. It then covers
     /// a WebAssembly program or test too. With `cache_links` off, mbx stores a

@@ -372,8 +372,14 @@ mbx settings set cache_executables true
   [built-in WebAssembly target](#webassembly-links) is stored with either value
   of `cache_executables`. To keep those out of the store too, leave
   `cache_links` on.
-- An executable that an earlier build stored stays in the store until
-  `mbx gc` evicts it.
+- An executable that an earlier build stored stays until a collection has to
+  evict objects. These executables then go before every other object, also when
+  the latest build of a checkout used them. This applies to `mbx gc`, to the
+  automatic sweep, and to collection on
+  [a disk that runs low](/managed-targets#when-the-disk-runs-low).
+  An object that a library, a proc macro, a build script, or a C compilation
+  also uses keeps its
+  [usual place](/managed-targets#collection-is-approximate).
 
 A compilation that this setting keeps out of the cache is a bypass with the
 reason `executables-not-cached`. `mbx explain` and `mbx analyze` show it.
