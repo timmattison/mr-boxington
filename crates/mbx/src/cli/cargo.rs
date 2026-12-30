@@ -759,6 +759,10 @@ fn cargo_with_settings_bypass_log_and_roots(
             if cache_links { "1" } else { "0" }.into(),
         );
         environment.insert(
+            session::CACHE_EXECUTABLES_ENV.into(),
+            if settings.cache_executables { "1" } else { "0" }.into(),
+        );
+        environment.insert(
             session::AR_DETERMINISM_ENV.into(),
             config.ar_determinism.clone(),
         );

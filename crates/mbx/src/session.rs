@@ -151,6 +151,9 @@ pub(crate) const INCREMENTAL_ROOT_ENV: &str = "MBX_INCREMENTAL_ROOT";
 pub(crate) const MANAGED_TARGET_LINKERS_ENV: &str = "MBX_MANAGED_TARGET_LINKERS";
 pub(crate) const MANAGED_LINKER_ENV: &str = "MBX_MANAGED_LINKER";
 pub const CACHE_LINKS_ENV: &str = "MBX_CACHE_LINKS";
+/// `1` when test binaries and executables may be cached; see
+/// [`cache_executables_requested`].
+pub(crate) const CACHE_EXECUTABLES_ENV: &str = "MBX_CACHE_EXECUTABLES";
 /// Group completed builds for one later cache export, used by CI actions.
 pub const CACHE_EXPORT_GROUP_ENV: &str = "MBX_CACHE_EXPORT_GROUP";
 pub(crate) const WORKSPACE_ROOT_ENV: &str = "MBX_WORKSPACE_ROOT";

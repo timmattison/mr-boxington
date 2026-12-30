@@ -570,6 +570,24 @@ pub(crate) struct RawConfig {
         scope = "env"
     )]
     cache_links: bool,
+    /// Keep test binaries and executables in the store.
+    ///
+    /// Off by default. mbx then links each test harness, program, example, and
+    /// benchmark again in each target directory, and the store has more space
+    /// for libraries. These files are large, and most of them change with each
+    /// edit, so few builds can restore one. An executable that an earlier build
+    /// stored stays until `mbx gc` evicts it. Proc macros and build scripts are
+    /// not affected: they obey only `cache_links`. Compilations that link
+    /// nothing, which is what `cargo check` and Clippy run, stay cached.
+    ///
+    /// This setting has an effect only while `cache_links` is on. It covers a
+    /// WebAssembly program too.
+    #[usage(
+        key = "cache_executables",
+        env = "MBX_CACHE_EXECUTABLES",
+        default = false
+    )]
+    cache_executables: bool,
     /// Append the full reason for every bypassed compilation to this path.
     #[usage(key = "bypass_log", env = "MBX_BYPASS_LOG", scope = "env")]
     _bypass_log: Option<PathBuf>,
@@ -1556,6 +1574,9 @@ pub(crate) struct CliSettings {
     pub removed_incremental_cap: bool,
     /// Whether natively linked programs may be cached.
     pub cache_links: bool,
+    /// Whether test binaries and executables are among them. Proc macros and
+    /// build scripts obey only `cache_links`.
+    pub cache_executables: bool,
     /// Whether the Cargo shim sends dev builds through blaze.
     pub blaze: bool,
     /// How many bytes of per-compilation rows one build may record; `None` is
@@ -1579,6 +1600,7 @@ impl Default for CliSettings {
             retired_seed_setting: false,
             removed_incremental_cap: false,
             cache_links: true,
+            cache_executables: false,
             blaze: false,
             events_max_size: Some(DEFAULT_EVENTS_MAX_SIZE),
         }
@@ -2135,6 +2157,7 @@ impl Config {
                 retired_seed_setting: false,
                 removed_incremental_cap: false,
                 cache_links: raw.cache_links,
+                cache_executables: raw.cache_executables,
                 blaze: raw.blaze,
                 events_max_size: parse_optional_byte_size(&raw.events_max_size)
                     .wrap_err(Invalid("events_max_size"))?,
