@@ -4,6 +4,7 @@ Describe 'Rust compilation cache' {
         $script:OriginalCacheDir = [Environment]::GetEnvironmentVariable('MBX_CACHE_DIR', 'Process')
         $script:OriginalGcAuto = [Environment]::GetEnvironmentVariable('MBX_GC_AUTO', 'Process')
         $script:OriginalTargetViews = [Environment]::GetEnvironmentVariable('MBX_TARGET_VIEWS', 'Process')
+        $script:OriginalCacheExecutables = [Environment]::GetEnvironmentVariable('MBX_CACHE_EXECUTABLES', 'Process')
         $script:OriginalTargetDir = [Environment]::GetEnvironmentVariable('CARGO_TARGET_DIR', 'Process')
         $script:TestRoot = Join-Path $TestDrive ([System.Guid]::NewGuid().ToString())
         New-Item -ItemType Directory -Path $script:TestRoot | Out-Null
@@ -11,6 +12,8 @@ Describe 'Rust compilation cache' {
         $env:MBX_CACHE_DIR = Join-Path $script:TestRoot 'cache'
         $env:MBX_GC_AUTO = '0'
         $env:MBX_TARGET_VIEWS = '0'
+        # These cases restore executables, which mbx stores only when asked.
+        $env:MBX_CACHE_EXECUTABLES = '1'
         Remove-Item Env:CARGO_TARGET_DIR -ErrorAction Ignore
     }
 
@@ -20,6 +23,7 @@ Describe 'Rust compilation cache' {
             @{ Name = 'MBX_CACHE_DIR'; Value = $script:OriginalCacheDir },
             @{ Name = 'MBX_GC_AUTO'; Value = $script:OriginalGcAuto },
             @{ Name = 'MBX_TARGET_VIEWS'; Value = $script:OriginalTargetViews },
+            @{ Name = 'MBX_CACHE_EXECUTABLES'; Value = $script:OriginalCacheExecutables },
             @{ Name = 'CARGO_TARGET_DIR'; Value = $script:OriginalTargetDir }
         )) {
             if ($null -eq $item.Value) {
