@@ -73,11 +73,12 @@ the TUI opens at once and keeps answering keys. Until the first totals are
 ready, the header and the Store screen show `Reading the store…`. After that
 they show the last totals while the next read runs, or
 `Store usage unavailable` if the last read failed. After each read the TUI waits
-ten times as long as that read took, and at least two seconds: a read of 0.1
-seconds repeats about every two seconds, and a read of 10 seconds about every
-110 seconds. Pausing starts no new read, but one that is already running still
-finishes. The savings and eviction figures do not wait for it; the TUI
-re-reads them every two seconds.
+ten times as long as that read took, and at least two seconds. It looks only
+every two seconds whether the next read is due, so a read of 0.1 seconds repeats
+about every four seconds, and a read of 10 seconds about every 110 seconds.
+Pausing starts no new read, but one that is already running still finishes. The
+savings and eviction figures do not wait for it; the TUI re-reads them every two
+seconds.
 
 [![Store dashboard showing lifetime savings, automatic pruning, and estimated workspace sharing](/screenshots/tui-store.png)](/screenshots/tui-store.png)
 
