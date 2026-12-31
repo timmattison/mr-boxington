@@ -62,10 +62,8 @@ pub(super) fn header(frame: &mut Frame, area: Rect, app: &App) {
         ]),
         saved,
     );
-    let ratio = match (&app.store_stats, app.store_budget) {
-        (Some(stats), Some(budget)) if budget > 0 => {
-            Some(stats.total_bytes() as f64 / budget as f64)
-        }
+    let ratio = match (app.store_usage.totals(), app.store_budget) {
+        (Ok(stats), Some(budget)) if budget > 0 => Some(stats.total_bytes() as f64 / budget as f64),
         _ => None,
     };
     let color = match ratio {
@@ -73,9 +71,9 @@ pub(super) fn header(frame: &mut Frame, area: Rect, app: &App) {
         Some(ratio) if ratio >= 0.9 => theme::WARNING,
         _ if app.store_budget == Some(0)
             && app
-                .store_stats
-                .as_ref()
-                .is_some_and(|stats| stats.total_bytes() > 0) =>
+                .store_usage
+                .totals()
+                .is_ok_and(|stats| stats.total_bytes() > 0) =>
         {
             theme::MISS
         }
@@ -90,15 +88,15 @@ pub(super) fn header(frame: &mut Frame, area: Rect, app: &App) {
         ),
         color,
     );
-    let label = match (&app.store_stats, app.store_budget) {
-        (Some(stats), Some(budget)) => format!(
+    let label = match (app.store_usage.totals(), app.store_budget) {
+        (Ok(stats), Some(budget)) => format!(
             "{} / {}{}",
             size(stats.total_bytes()),
             size(budget),
             if budget == 0 { " · zero budget" } else { "" }
         ),
-        (Some(stats), None) => format!("{} · budget unavailable", size(stats.total_bytes())),
-        _ => "Store usage unavailable".into(),
+        (Ok(stats), None) => format!("{} · budget unavailable", size(stats.total_bytes())),
+        (Err(text), _) => text.into(),
     };
     frame.render_widget(
         Paragraph::new(label).style(Style::new().fg(theme::TEXT).bold()),
@@ -343,8 +341,8 @@ pub(super) fn store(frame: &mut Frame, area: Rect, app: &App) -> bool {
     ])
     .split(rows[0]);
     let left = Layout::vertical([Constraint::Length(12), Constraint::Min(0)]).split(columns[0]);
-    let mut inventory = match &app.store_stats {
-        Some(stats) => vec![
+    let mut inventory = match app.store_usage.totals() {
+        Ok(stats) => vec![
             Line::from(format!(
                 "{} objects · {}",
                 number(stats.objects),
@@ -360,7 +358,7 @@ pub(super) fn store(frame: &mut Frame, area: Rect, app: &App) -> bool {
                 stats.live_checkouts, stats.stale_checkouts
             )),
         ],
-        None => vec![Line::from("Store usage unavailable")],
+        Err(text) => vec![Line::from(text)],
     };
     inventory.extend([
         Line::default(),

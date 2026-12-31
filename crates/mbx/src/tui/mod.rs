@@ -14,6 +14,7 @@ mod app;
 mod dashboard;
 mod health;
 mod insights;
+mod store_walk;
 mod theme;
 mod ui;
 
@@ -192,7 +193,7 @@ fn snapshot(store: &Path) {
     let mut app = App::new(store, MAX_FOLLOWED);
     app.tick(MAX_FOLLOWED);
     println!("store: {}", store.display());
-    if let Some(stats) = &app.store_stats {
+    if let Ok(stats) = app.store_usage.totals() {
         println!(
             "objects: {} ({}); action results: {} ({})",
             stats.objects,

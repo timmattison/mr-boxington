@@ -4,6 +4,7 @@
 //! terminal: every screen is a function of this struct, and this struct is a
 //! function of the events read so far.
 
+use super::store_walk::{StoreUsage, StoreWalk};
 use crate::events::{ActionOutcome, SessionEvent, SessionState, SessionTail};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -188,7 +189,8 @@ pub(crate) struct App {
     pub store_scroll: usize,
     pub cheeky: bool,
     pub paused: bool,
-    pub store_stats: Option<crate::store::StoreStats>,
+    pub store_usage: StoreUsage,
+    store_walk: StoreWalk,
     pub savings: crate::savings::Tally,
     pub sharing: Option<crate::stats::SharingEstimate>,
     pub health: super::health::Health,
@@ -201,6 +203,12 @@ pub(crate) struct App {
 
 impl App {
     pub(crate) fn new(store: &Path, limit: usize) -> Self {
+        let walk = StoreWalk::new(|store| crate::store::stats(store).ok());
+        Self::with_store_walk(store, limit, walk)
+    }
+
+    /// A dashboard that gets the store totals from `store_walk`.
+    fn with_store_walk(store: &Path, limit: usize, store_walk: StoreWalk) -> Self {
         let mut app = Self {
             store: store.to_path_buf(),
             tails: Vec::new(),
@@ -212,7 +220,8 @@ impl App {
             store_scroll: 0,
             cheeky: true,
             paused: false,
-            store_stats: None,
+            store_usage: StoreUsage::Unavailable,
+            store_walk,
             savings: crate::savings::Tally::default(),
             sharing: None,
             health: super::health::Health::default(),
@@ -316,7 +325,7 @@ impl App {
         {
             return;
         }
-        let Some(stats) = &self.store_stats else {
+        let Ok(stats) = self.store_usage.totals() else {
             return;
         };
         let bytes = stats.total_bytes();
@@ -350,7 +359,10 @@ impl App {
         if self.paused {
             return;
         }
-        self.store_stats = crate::store::stats(&self.store).ok();
+        self.store_walk.start_if_due(&self.store);
+        if let Some(usage) = self.store_walk.take() {
+            self.store_usage = usage;
+        }
         self.savings = crate::savings::read_tally(&self.store);
         self.health.observe_evictions(
             Instant::now(),

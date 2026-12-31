@@ -1,3 +1,4 @@
+use super::super::store_walk::StoreUsage;
 use super::*;
 use crate::events::{ActionDetail, EventWriter};
 use ratatui::backend::TestBackend;
@@ -207,7 +208,7 @@ fn capacity_handles_over_budget_and_zero_budget() {
     let store = tempfile::tempdir().unwrap();
     let mut app = App::new(store.path(), 50);
     app.store_budget = Some(1000);
-    app.store_stats = Some(crate::store::StoreStats {
+    app.store_usage = StoreUsage::Known(crate::store::StoreStats {
         object_bytes: 1500,
         ..Default::default()
     });
@@ -216,7 +217,7 @@ fn capacity_handles_over_budget_and_zero_budget() {
     app.store_budget = Some(0);
     assert!(render(&app, 80, 24).contains("zero budget"));
     assert!(render(&app, 120, 36).contains("zero budget"));
-    app.store_stats = None;
+    app.store_usage = StoreUsage::Unavailable;
     assert!(render(&app, 80, 24).contains("Store usage unavailable"));
 }
 
