@@ -890,8 +890,9 @@ could not measure it.
 `removed_bytes` is the same logical size that `mbx gc` reports. It can be more
 than `before_bytes` minus `after_bytes`, because it also counts data that the
 size of the class leaves out: prediction data, old session records, and abandoned
-downloads for `action_store`, and unused units of
-[ordinary target directories](#ordinary-target-directories) for `targets`.
+downloads for `action_store`, unused units of
+[ordinary target directories](#ordinary-target-directories) for `targets`, and
+abandoned sandboxes for `build_server`.
 
 Before a line that would take the file to 8 MiB, mbx renames the file to
 `sweep-history.jsonl.1`, which replaces the older one. The two files together

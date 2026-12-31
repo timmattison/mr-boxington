@@ -222,7 +222,7 @@ pub(super) fn run(
         dry_run,
     );
     if let Ok(outcome) = &pruned {
-        history.classes.targets = sweep_history::Class::targets(outcome);
+        history.classes.targets = sweep_history::Class::first(outcome);
     }
     let projected_target_bytes = match &pruned {
         Ok(outcome) => Some(outcome.remaining_bytes),
@@ -1609,7 +1609,7 @@ pub(super) fn prune_targets(
                 pruned.removed_stale_views,
                 pruned.remaining_views
             );
-            classes.targets = sweep_history::Class::targets(&pruned);
+            classes.targets = sweep_history::Class::first(&pruned);
             PruneReport {
                 remaining_bytes: accounting_complete
                     .then_some(pruned.remaining_bytes.saturating_add(incremental_remaining)),

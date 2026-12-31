@@ -97,16 +97,20 @@ impl From<&store::CollectionDetail> for Removed {
     }
 }
 
-/// What one pass over a class removed, and what it left.
+/// What one pass over a class found, removed, and left.
 pub(super) struct Pass {
+    /// `None` when the pass does not tell, or could not see all of the class.
+    before_bytes: Option<u64>,
     removed: Removed,
     /// `None` when the pass could not see all of the class.
     remaining_bytes: Option<u64>,
 }
 
+/// What the store held before is in its [`store::CollectionDetail`].
 impl From<&store::GcOutcome> for Pass {
     fn from(outcome: &store::GcOutcome) -> Self {
         Self {
+            before_bytes: None,
             removed: Removed {
                 removed_count: outcome
                     .removed_objects
@@ -122,6 +126,7 @@ impl From<&store::GcOutcome> for Pass {
 impl From<&target::CollectionOutcome> for Pass {
     fn from(outcome: &target::CollectionOutcome) -> Self {
         Self {
+            before_bytes: Some(outcome.bytes_before),
             removed: Removed {
                 removed_count: outcome.removed_views.saturating_add(outcome.removed_units),
                 removed_bytes: outcome.freed_bytes(),
@@ -135,6 +140,11 @@ impl From<&target::CollectionOutcome> for Pass {
 impl From<&incremental::PruneOutcome> for Pass {
     fn from(outcome: &incremental::PruneOutcome) -> Self {
         Self {
+            before_bytes: Some(
+                outcome
+                    .remaining_bytes
+                    .saturating_add(outcome.removed_bytes),
+            ),
             removed: Removed {
                 removed_count: outcome
                     .removed_units
@@ -149,6 +159,11 @@ impl From<&incremental::PruneOutcome> for Pass {
 impl From<&out_dir::PruneOutcome> for Pass {
     fn from(outcome: &out_dir::PruneOutcome) -> Self {
         Self {
+            before_bytes: Some(
+                outcome
+                    .remaining_bytes
+                    .saturating_add(outcome.removed_bytes),
+            ),
             removed: Removed {
                 removed_count: outcome.removed_directories,
                 removed_bytes: outcome.removed_bytes,
@@ -161,14 +176,16 @@ impl From<&out_dir::PruneOutcome> for Pass {
 /// Inputs of other machines, and abandoned sandboxes.
 impl From<&build_server::PruneOutcome> for Pass {
     fn from(outcome: &build_server::PruneOutcome) -> Self {
+        let listed_whole = outcome.unlisted == 0;
         Self {
+            before_bytes: listed_whole.then_some(outcome.bytes_before),
             removed: Removed {
                 removed_count: outcome
                     .removed_inputs
                     .saturating_add(outcome.removed_sandboxes),
                 removed_bytes: outcome.removed_bytes,
             },
-            remaining_bytes: (outcome.unlisted == 0).then_some(outcome.remaining_bytes),
+            remaining_bytes: listed_whole.then_some(outcome.remaining_bytes),
         }
     }
 }
@@ -185,24 +202,13 @@ pub(super) struct Class {
 }
 
 impl Class {
-    /// The first pass over a class that it measured only after it: what it
-    /// left and what it removed were there before.
+    /// The first pass over a class.
     pub(super) fn first(pass: impl Into<Pass>) -> Self {
         let pass = pass.into();
         Self {
-            before_bytes: pass
-                .remaining_bytes
-                .map(|remaining| remaining.saturating_add(pass.removed.removed_bytes)),
+            before_bytes: pass.before_bytes,
             after_bytes: pass.remaining_bytes,
             removed: pass.removed,
-        }
-    }
-
-    /// The first pass over the managed targets, which measured them before it.
-    pub(super) fn targets(outcome: &target::CollectionOutcome) -> Self {
-        Self {
-            before_bytes: Some(outcome.bytes_before),
-            ..Self::first(outcome)
         }
     }
 

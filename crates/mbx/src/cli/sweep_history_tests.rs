@@ -356,6 +356,7 @@ fn a_part_of_the_build_server_is_not_given_as_the_whole() {
     let pass = |unlisted| build_server::PruneOutcome {
         removed_inputs: 1,
         removed_bytes: 100,
+        bytes_before: 400,
         remaining_bytes: 300,
         unlisted,
         ..Default::default()
