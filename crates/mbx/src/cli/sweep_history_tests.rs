@@ -1,4 +1,5 @@
 use super::gc_tests::{always_short, build_server_input, low_disk_view};
+use super::sweep_history::Class;
 use super::*;
 use crate::build_server::inputs as build_server;
 use mbx_cache_core::{CacheDigest, LocalCas};
@@ -263,6 +264,7 @@ fn break_class(config: &Config, class: &str) {
         "targets" => config.target.root.join("v1"),
         "incremental" => config.cache_dir.join("incremental"),
         "generated" => config.cache_dir.join(crate::out_dir::ROOT),
+        "build_server" => build_server::inputs_dir(&build_server::state_dir(&config.cache_dir)),
         "action_store" => config.store_dir().join("cas/v1"),
         _ => unreachable!("{class}"),
     };
@@ -275,7 +277,13 @@ fn break_class(config: &Config, class: &str) {
 #[test]
 fn a_class_that_cannot_be_measured_has_no_size() {
     for automatic in [false, true] {
-        for class in ["targets", "incremental", "generated", "action_store"] {
+        for class in [
+            "targets",
+            "incremental",
+            "generated",
+            "build_server",
+            "action_store",
+        ] {
             let directory = tempfile::tempdir().unwrap();
             let config = swept_config(directory.path());
             break_class(&config, class);
@@ -314,6 +322,34 @@ fn a_class_that_cannot_be_measured_has_no_size() {
             }
         }
     }
+}
+
+/// A build server can hold inputs that the collection cannot list beside
+/// those that it removed. Their size is not known, thus neither is that of the
+/// class.
+#[test]
+fn a_part_of_the_build_server_is_not_given_as_the_whole() {
+    let pass = |unlisted| build_server::PruneOutcome {
+        removed_inputs: 1,
+        removed_bytes: 100,
+        remaining_bytes: 300,
+        unlisted,
+        ..Default::default()
+    };
+    let removed_once = |before: Value, after: Value| {
+        json!({
+            "before_bytes": before,
+            "after_bytes": after,
+            "removed_count": 1,
+            "removed_bytes": 100,
+        })
+    };
+
+    let [whole, part] =
+        [0, 1].map(|unlisted| serde_json::to_value(Class::first(&pass(unlisted))).unwrap());
+
+    assert_eq!(whole, removed_once(json!(400), json!(300)));
+    assert_eq!(part, removed_once(json!(null), json!(null)));
 }
 
 #[test]
