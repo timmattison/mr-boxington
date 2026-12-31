@@ -538,6 +538,8 @@ mod exec_tests;
 #[cfg(test)]
 mod gc_tests;
 #[cfg(test)]
+mod limits_record_tests;
+#[cfg(test)]
 mod prefetch_tests;
 #[cfg(test)]
 mod reserve_tests;

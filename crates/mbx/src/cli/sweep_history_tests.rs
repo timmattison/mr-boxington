@@ -10,7 +10,7 @@ use std::time::Duration;
 const MBX_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Each line of the history of `store`, the oldest first.
-fn history(store: &Path) -> Vec<Value> {
+pub(super) fn history(store: &Path) -> Vec<Value> {
     std::fs::read_to_string(store.join("gc/v1/sweep-history.jsonl"))
         .unwrap_or_default()
         .lines()
@@ -19,7 +19,7 @@ fn history(store: &Path) -> Vec<Value> {
 }
 
 /// The bytes of the files on disk that the size of the action store counts.
-fn bytes_on_disk(store: &Path) -> u64 {
+pub(super) fn bytes_on_disk(store: &Path) -> u64 {
     fn tree(path: &Path) -> u64 {
         let Ok(entries) = std::fs::read_dir(path) else {
             return 0;
@@ -38,7 +38,7 @@ fn bytes_on_disk(store: &Path) -> u64 {
 }
 
 /// A configuration in `root` whose automatic sweep always is due.
-fn swept_config(root: &Path) -> Config {
+pub(super) fn swept_config(root: &Path) -> Config {
     let mut config = super::cargo_tests::managed_target_config(root);
     config.gc.auto = true;
     config.gc.interval = Duration::ZERO;
@@ -46,7 +46,7 @@ fn swept_config(root: &Path) -> Config {
 }
 
 /// Store an object of each size, the first one used the longest ago.
-fn store_objects(store: &Path, sizes: &[usize]) {
+pub(super) fn store_objects(store: &Path, sizes: &[usize]) {
     let cas = LocalCas::new(store);
     for (index, size) in (0_u8..).zip(sizes) {
         let contents = vec![index; *size];
@@ -175,7 +175,7 @@ fn a_dry_run_appends_no_line() {
 }
 
 /// What each class but the action store holds, by its own measurement.
-fn other_classes(config: &Config) -> [(&'static str, u64); 4] {
+pub(super) fn other_classes(config: &Config) -> [(&'static str, u64); 4] {
     let state = build_server::state_dir(&config.cache_dir);
     [
         (
@@ -219,7 +219,7 @@ fn incremental_session(config: &Config, root: &Path, bytes: usize) {
 
 /// Something that [`retention_under_other_classes`] removes in each class but
 /// the action store.
-fn fill_other_classes(config: &Config, root: &Path) {
+pub(super) fn fill_other_classes(config: &Config, root: &Path) {
     for (name, updated) in [("older", 1), ("newer", 2)] {
         low_disk_view(config, root, name, updated, &[("artifact", 64)], false);
     }

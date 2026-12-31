@@ -19,7 +19,7 @@ struct SizedStore {
     object: PathBuf,
     /// The managed target of a checkout that exists.
     live_target: PathBuf,
-    /// The managed target of a checkout that is gone.
+    /// The managed target of a checkout that [`Self::abandon`] deletes.
     abandoned_target: PathBuf,
 }
 
@@ -55,14 +55,16 @@ impl SizedStore {
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
-            checkout
-                .join("target")
-                .canonicalize()
-                .unwrap()
-                .join("debug/output")
+            let view = checkout.join("target").canonicalize().unwrap();
+            // A collection spares what a command claimed a moment ago.
+            let record = view.with_extension("json");
+            let mut claim: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+            claim["updated_secs"] = (claim["updated_secs"].as_u64().unwrap() - 86_400).into();
+            std::fs::write(&record, claim.to_string()).unwrap();
+            view.join("debug/output")
         });
         grow(&live_target);
-        std::fs::remove_dir_all(path.join("abandoned")).unwrap();
 
         Self {
             root,
@@ -70,6 +72,11 @@ impl SizedStore {
             live_target,
             abandoned_target,
         }
+    }
+
+    /// Delete the checkout of the abandoned target.
+    fn abandon(&self) {
+        std::fs::remove_dir_all(self.path("abandoned")).unwrap();
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -116,6 +123,30 @@ impl SizedStore {
     /// What is there of the object, the live target and the abandoned one.
     fn holds(&self) -> [bool; 3] {
         [&self.object, &self.live_target, &self.abandoned_target].map(|path| path.exists())
+    }
+
+    /// The last line of the history of the collections.
+    fn last_collection(&self) -> serde_json::Value {
+        let history = std::fs::read_to_string(self.state("sweep-history.jsonl")).unwrap();
+        serde_json::from_str(history.lines().last().unwrap()).unwrap()
+    }
+
+    /// `text` tells what this process missed, and what to do.
+    #[track_caller]
+    fn assert_refusal(&self, text: &str) {
+        for part in [
+            self.path("unconfigured/mbx/config.toml")
+                .display()
+                .to_string(),
+            self.path("configured/mbx/config.toml")
+                .display()
+                .to_string(),
+            format!("XDG_CONFIG_HOME=\"{}\"", self.path("configured").display()),
+            "`mbx gc --max-size ".to_owned(),
+        ] {
+            assert!(text.contains(&part), "no {part} in: {text}");
+        }
+        assert_eq!(text.lines().count(), 1, "{text}");
     }
 
     fn limits_record(&self) -> Option<serde_json::Value> {
@@ -167,6 +198,7 @@ fn a_collection_that_read_a_config_file_records_its_limits() {
 fn a_collection_does_not_fail_because_its_limits_cannot_be_recorded() {
     for args in [&[][..], &["--automatic"]] {
         let store = SizedStore::new();
+        store.abandon();
         // No file can replace a directory that is not empty.
         std::fs::create_dir_all(store.state("limits.json").join("occupied")).unwrap();
 
@@ -181,4 +213,62 @@ fn a_collection_does_not_fail_because_its_limits_cannot_be_recorded() {
         let log = String::from_utf8_lossy(&output.stderr);
         assert!(log.contains("limits.json"), "{args:?}: {log}");
     }
+}
+
+/// A test harness often gives its children a temporary `XDG_CONFIG_HOME` and
+/// keeps `HOME`, thus also the cache directory.
+#[test]
+fn an_automatic_sweep_that_missed_the_config_file_removes_nothing_for_a_limit() {
+    let store = SizedStore::new();
+    assert_success(&store.gc("configured", &["--automatic"]));
+    assert_eq!(store.holds(), [true; 3], "all of it is below the limits");
+    store.abandon();
+
+    let output = store.gc("unconfigured", &["--automatic"]);
+
+    assert_success(&output);
+    assert_eq!(store.holds(), [true; 3]);
+    let line = store.last_collection();
+    assert_eq!(line["trigger"], "automatic");
+    let refused = line["refused"].as_str().expect("the line has the reason");
+    store.assert_refusal(refused);
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(log.contains(refused), "the sweep warns: {log}");
+    assert_eq!(
+        line["store_budget"],
+        serde_json::Value::Null,
+        "the sweep held the store to no size"
+    );
+
+    let project = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    let (_, stderr) = build_with(
+        project.path(),
+        &store.cache(),
+        &project.path().join("report.json"),
+        &[],
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("mbx[gc]: ") && line.ends_with(refused)),
+        "the next build says it: {stderr}"
+    );
+
+    // The disk needs the space, whoever sized the store.
+    let output = store.gc_with(
+        "unconfigured",
+        &["--automatic"],
+        &[("MBX_GC_MIN_FREE_SIZE", "1PiB")],
+    );
+    assert_success(&output);
+    assert_eq!(store.holds(), [false; 3]);
+    let line = store.last_collection();
+    assert!(line["refused"].is_string(), "{line}");
+    assert_eq!(line["short_disks"].as_array().unwrap().len(), 1, "{line}");
+    let report = std::fs::read_to_string(store.state("last-sweep-report")).unwrap();
+    assert!(
+        report.contains("because the disk was under gc.min_free_size"),
+        "{report}"
+    );
 }
