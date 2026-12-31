@@ -2,7 +2,7 @@
 
 use crate::config::{CliSettings, Config};
 use crate::events::{ActionOutcome, SessionEvent};
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use mbx_cache_core::ActionDiagnostic;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,7 +66,7 @@ pub(crate) fn last(
             let mut sessions = load_sessions(&store, against)?;
             sessions.retain(|session| session.id != target.id);
             if sessions.is_empty() {
-                eyre::bail!(
+                jdx_err::bail!(
                     "{} holds no recorded build other than the one being explained",
                     against.display()
                 );
@@ -86,7 +86,7 @@ pub(crate) fn last_recorded(config: &Config) -> Result<(RecordedSession, Baselin
     let cwd = std::env::current_dir()?;
     let mut sessions = recorded_sessions(&config.store_dir())?;
     let Some(target_index) = select_recorded_session(&sessions, &cwd) else {
-        eyre::bail!(
+        jdx_err::bail!(
             "no recorded build was found for {} or a workspace that contains it; run a build with session events enabled first",
             cwd.display()
         );
@@ -329,14 +329,14 @@ fn load_sessions(store: &Path, spec: &Path) -> Result<Vec<RecordedSession>> {
     {
         let path = crate::events::session_paths(store, id).events;
         if !path.is_file() {
-            eyre::bail!(
+            jdx_err::bail!(
                 "no recorded build {id} was found in {}; name a session ID, a session file, or a directory of session files",
                 store.join(crate::events::SESSIONS_DIR).display()
             );
         }
         files.push(path);
     } else {
-        eyre::bail!("{} does not exist", spec.display());
+        jdx_err::bail!("{} does not exist", spec.display());
     }
     let mut sessions = Vec::new();
     for file in &files {
@@ -345,7 +345,7 @@ fn load_sessions(store: &Path, spec: &Path) -> Result<Vec<RecordedSession>> {
         }
     }
     if sessions.is_empty() {
-        eyre::bail!("{} holds no recorded build", spec.display());
+        jdx_err::bail!("{} holds no recorded build", spec.display());
     }
     // File names may have changed in transit; the recorded IDs order the
     // builds as they ran.
@@ -891,6 +891,11 @@ fn bypass_hints(
             "\n  a restored build script runs no C compiler, so set `MBX_BUILD_SCRIPT_EXECUTION=0` to see C compilation bypasses",
         );
     }
+    if counts.contains_key("cc-unknown-flag") {
+        lines[0].push_str(
+            "\n  cc-unknown-flag: session history omits compiler arguments because they can contain local paths. The live `mbx explain` report shows the rejected flag under `cc-unknown-flag`.",
+        );
+    }
     if counts.contains_key("cc-unsupported-environment") {
         let is_search_path = |name: &str| mbx_cache_cc::SEARCH_PATH_ENVIRONMENT.contains(&name);
         let label = |name: &str| {
@@ -1280,10 +1285,10 @@ fn parse_records(contents: &str) -> Result<Records> {
         let kind = fields.next().unwrap_or_default();
         let detail = fields
             .next()
-            .ok_or_else(|| eyre::eyre!("invalid bypass record on line {}", index + 1))?;
+            .ok_or_else(|| jdx_err::err!("invalid bypass record on line {}", index + 1))?;
         if kind == "@observation" {
             let observation = fields.next().ok_or_else(|| {
-                eyre::eyre!("invalid cacheability observation on line {}", index + 1)
+                jdx_err::err!("invalid cacheability observation on line {}", index + 1)
             })?;
             records
                 .observations
@@ -1291,7 +1296,7 @@ fn parse_records(contents: &str) -> Result<Records> {
             continue;
         }
         if kind.is_empty() || detail.is_empty() {
-            eyre::bail!("invalid bypass record on line {}", index + 1);
+            jdx_err::bail!("invalid bypass record on line {}", index + 1);
         }
         records.add(kind, detail, fields.next());
     }
@@ -1573,6 +1578,14 @@ mod tests {
     }
 
     const NAMES: &[&str] = &["GCC_EXEC_PREFIX", "COMPILER_PATH"];
+
+    #[test]
+    fn last_build_points_unknown_cc_flags_to_the_live_report() {
+        let counts = BTreeMap::from([("cc-unknown-flag", 94)]);
+        let lines = bypass_hints(&counts, NAMES, |_| false);
+        assert!(lines[0].contains("MBX_BUILD_SCRIPT_EXECUTION=0"));
+        assert!(lines[0].contains("rejected flag under `cc-unknown-flag`"));
+    }
 
     #[test]
     fn last_build_points_a_bypass_at_the_command_that_names_it() {

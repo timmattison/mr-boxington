@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::config::RetentionSettings;
 #[cfg(test)]
 use crate::util::workspace_root;
-use eyre::Result;
+use jdx_err::Result;
 #[cfg(test)]
 use std::path::Path;
 #[cfg(test)]
@@ -21,6 +21,7 @@ mod cargo_invocation;
 mod clean;
 mod doctor;
 mod edit;
+mod elsewhere;
 mod exec;
 mod explain;
 mod gc;
@@ -242,6 +243,19 @@ enum Commands {
     /// first out once they pass `gc.build_server_max_size` or go unused for
     /// 14 days. Removing one never disturbs a compilation that is using it.
     BuildServer,
+    /// Run a Cargo command that another machine handed over. Started by a runner.
+    ///
+    /// A machine whose `elsewhere.command` setting names a runner has it start
+    /// this command here, in a copy of the checkout. There is no reason to type
+    /// it.
+    ///
+    /// If this machine's Rust compiler is not the one in `--rustc`, nothing is
+    /// run and the exit code is 75, which tells the other machine to run the
+    /// command itself. Otherwise the exit code is the command's own. One that
+    /// ends with 75, 125, 126, or 127 is reported as 101, because the other
+    /// machine takes those for a failure of the runner. The command is never
+    /// handed on to a third machine.
+    RunReceived(elsewhere::ReceivedArgs),
     #[usage(external_subcommand)]
     Cargo(Vec<String>),
 }
@@ -289,6 +303,8 @@ fn compiles_nothing(command: &Commands) -> Option<&'static str> {
         // It compiles with the toolchain each sender names, never one of
         // this command line's choosing.
         Commands::BuildServer => Some("build-server"),
+        // The toolchain comes with the command it was typed for.
+        Commands::RunReceived(_) => Some("run-received"),
         Commands::Doctor(_) | Commands::Explain(_) | Commands::Prefetch(_) | Commands::Cargo(_) => {
             None
         }
@@ -308,7 +324,7 @@ pub fn run() -> Result<ExitCode> {
     if let Some(toolchain) = toolchain
         && let Some(command) = compiles_nothing(&cli.command)
     {
-        eyre::bail!(
+        jdx_err::bail!(
             "+{toolchain} names a toolchain to compile with, and `mbx {command}` compiles nothing"
         );
     }
@@ -321,6 +337,12 @@ pub fn run() -> Result<ExitCode> {
     if let Commands::Reserve(args) = &mut cli.command {
         args.command = original_reserve_arguments(&original)?;
     }
+    if let Commands::RunReceived(args) = &mut cli.command {
+        args.arguments = original_received_arguments(&original)?;
+        // Before the configuration is loaded: the command that this one starts
+        // loads it, with the environment that came along.
+        return elsewhere::receive(args);
+    }
     if let Commands::Doctor(args) = &cli.command {
         // Doctor describes the toolchain selected at this invocation site.
         // In particular, a mise Cargo wrapper is what resolves a project-local
@@ -330,7 +352,7 @@ pub fn run() -> Result<ExitCode> {
     }
     if let Commands::Completion { shell } = &cli.command {
         let shell = usage_rs::complete::Shell::from_name(shell)
-            .ok_or_else(|| eyre::eyre!("unsupported shell: {shell}"))?;
+            .ok_or_else(|| jdx_err::err!("unsupported shell: {shell}"))?;
         print!("{}", Cli::completion_script(shell));
         return Ok(ExitCode::SUCCESS);
     }
@@ -348,6 +370,9 @@ pub fn run() -> Result<ExitCode> {
             unreachable!("completion was handled before configuration loading")
         }
         Commands::Doctor(_) => unreachable!("doctor was handled before configuration loading"),
+        Commands::RunReceived(_) => {
+            unreachable!("run-received was handled before configuration loading")
+        }
         Commands::Edit => unreachable!("edit was handled before configuration loading"),
         Commands::Settings(_) => {
             unreachable!("settings were handled before configuration loading")
@@ -365,7 +390,7 @@ pub fn run() -> Result<ExitCode> {
         Commands::Gc(args) if args.automatic => {
             if args.json || args.dry_run || args.max_size.is_some() || args.rustc_version.is_some()
             {
-                eyre::bail!("--automatic runs the configured sweep and takes no other option");
+                jdx_err::bail!("--automatic runs the configured sweep and takes no other option");
             }
             gc::run_automatic(&config, &settings.retention).map(|()| ExitCode::SUCCESS)
         }
@@ -417,7 +442,7 @@ fn original_exec_arguments(arguments: &[std::ffi::OsString]) -> Result<Vec<Strin
         .iter()
         .position(|argument| argument == std::ffi::OsStr::new("exec"))
     else {
-        eyre::bail!("could not recover exec arguments");
+        jdx_err::bail!("could not recover exec arguments");
     };
     let mut rest = &arguments[index + 1..];
     while let Some(first) = rest.first().and_then(|argument| argument.to_str()) {
@@ -447,7 +472,7 @@ fn original_reserve_arguments(arguments: &[std::ffi::OsString]) -> Result<Vec<St
         .iter()
         .position(|argument| argument == std::ffi::OsStr::new("reserve"))
     else {
-        eyre::bail!("could not recover reserve arguments");
+        jdx_err::bail!("could not recover reserve arguments");
     };
     let mut rest = &arguments[index + 1..];
     while let Some(first) = rest.first().and_then(|argument| argument.to_str()) {
@@ -468,12 +493,21 @@ fn original_reserve_arguments(arguments: &[std::ffi::OsString]) -> Result<Vec<St
     strings(rest)
 }
 
+/// Recover what follows the first `--` of `mbx run-received`. The parser would
+/// take a later one, which Cargo needs, as well.
+fn original_received_arguments(arguments: &[std::ffi::OsString]) -> Result<Vec<String>> {
+    let Some(index) = arguments.iter().position(|argument| argument == "--") else {
+        jdx_err::bail!("run-received needs -- before the Cargo command's arguments");
+    };
+    strings(&arguments[index + 1..])
+}
+
 fn original_prefetch_arguments(arguments: &[std::ffi::OsString]) -> Result<Vec<String>> {
     let Some(index) = arguments
         .iter()
         .position(|argument| argument == std::ffi::OsStr::new("prefetch"))
     else {
-        eyre::bail!("could not recover prefetch arguments");
+        jdx_err::bail!("could not recover prefetch arguments");
     };
     strings(&arguments[index + 1..])
 }
@@ -485,7 +519,7 @@ fn strings(arguments: &[std::ffi::OsString]) -> Result<Vec<String>> {
             argument
                 .to_str()
                 .map(str::to_owned)
-                .ok_or_else(|| eyre::eyre!("Cargo arguments must be valid UTF-8"))
+                .ok_or_else(|| jdx_err::err!("Cargo arguments must be valid UTF-8"))
         })
         .collect()
 }

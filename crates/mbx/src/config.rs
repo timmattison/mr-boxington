@@ -5,7 +5,7 @@
 
 use crate::util::parse_duration;
 use bytesize::ByteSize;
-use eyre::{Context, Result, bail};
+use jdx_err::{Context, Result, bail};
 pub(crate) use mbx_cache_cargo::config_file_path;
 use mbx_cache_core::{
     DEFAULT_S3_COMPRESSION_LEVEL, MAX_S3_COMPRESSION_LEVEL, MIN_S3_COMPRESSION_LEVEL,
@@ -622,7 +622,64 @@ pub(crate) struct RawConfig {
     #[usage(flatten)]
     scheduler: RawScheduler,
     #[usage(flatten)]
+    elsewhere: RawElsewhere,
+    #[usage(flatten)]
     linker: RawLinker,
+}
+
+#[derive(Debug, usage_rs::Config)]
+#[usage(prefix = "elsewhere")]
+struct RawElsewhere {
+    /// Allow handing whole Cargo commands to another machine.
+    ///
+    /// Nothing is handed over without `elsewhere.command` and
+    /// `elsewhere.projects`. `MBX_ELSEWHERE=0` keeps one command here. This may
+    /// also be set in workspace `.mbx.toml`; the environment variable wins.
+    #[usage(env = "MBX_ELSEWHERE", default = true)]
+    enabled: bool,
+    /// Program that runs a command on another machine, and its first arguments.
+    ///
+    /// While this machine is busy, mbx starts it with a Cargo command after
+    /// these words. It has to run that command in a copy of the current
+    /// checkout and pass its output and exit code through. It ends with exit
+    /// code 75 if the command was never started, and only then. See
+    /// [Running commands elsewhere](/elsewhere).
+    #[usage(env = "MBX_ELSEWHERE_COMMAND", parse = "list_by_comma")]
+    command: Option<Vec<String>>,
+    /// Projects whose commands may run elsewhere, such as `github.com/acme/*`.
+    ///
+    /// Each is compared with the URL of the repository's `origin` remote,
+    /// written as `host/owner/name`. `*` stands for anything. The other machine
+    /// runs the project's build scripts and tests.
+    #[usage(env = "MBX_ELSEWHERE_PROJECTS", parse = "list_by_comma")]
+    projects: Option<Vec<String>>,
+    /// Load for each CPU from which on commands are handed over.
+    ///
+    /// Compared with the average of the last minute. With 0.5, a machine with
+    /// 32 CPUs hands over from a load of 16. 0 always hands over.
+    #[usage(env = "MBX_ELSEWHERE_MIN_LOAD", default = 0.5)]
+    min_load: f64,
+    /// Keep a command here if it last took less than this, such as `20s`.
+    ///
+    /// mbx remembers how long `test`, `nextest run`, `clippy`, and `check` last
+    /// took here in each workspace.
+    #[usage(env = "MBX_ELSEWHERE_MIN_DURATION", default = "20s")]
+    min_duration: String,
+    /// Commands that may be away at the same time. More of them run here.
+    #[usage(env = "MBX_ELSEWHERE_MAX_JOBS", default = 2)]
+    max_jobs: i64,
+    /// CPUs for a command that could not be started elsewhere and runs here.
+    #[usage(
+        env = "MBX_ELSEWHERE_LOCAL_CPUS",
+        default_note = "a quarter of the machine's logical CPUs"
+    )]
+    local_cpus: Option<i64>,
+    /// Names of further environment variables to send along.
+    ///
+    /// Known options of Cargo, rustc, and test runners, such as `RUSTFLAGS`,
+    /// are always sent. The values are visible in the runner's command line.
+    #[usage(env = "MBX_ELSEWHERE_ENV", parse = "list_by_comma")]
+    env: Option<Vec<String>>,
 }
 
 #[derive(Debug, usage_rs::Config)]
@@ -935,8 +992,10 @@ struct RawGc {
     /// Shared budget for learned incremental state and generated source trees,
     /// or `"none"`.
     ///
-    /// Over budget, mbx collects inactive incremental units least recently
-    /// used first, using rustc session directory modification times.
+    /// Over budget, mbx collects inactive incremental units from deleted
+    /// checkouts first, then from other checkouts. Within each group, the
+    /// least recently used units go first, based on rustc session directory
+    /// modification times.
     /// Generated source trees are collected first, capped at their current
     /// size or 10% of this shared budget, whichever is smaller. Incremental
     /// units get the remaining budget.
@@ -1154,6 +1213,8 @@ pub struct Config {
     /// SSH destinations of the machines that take compilations this one would
     /// have to queue, in the order they are asked.
     pub build_servers: Vec<String>,
+    /// Handing whole Cargo commands to another machine.
+    pub elsewhere: ElsewhereSettings,
     /// Store fresh compiler outputs by hard link where the filesystem cannot
     /// clone them. `None` follows CI detection; see
     /// [`Config::store_hardlink_enabled`].
@@ -1259,6 +1320,7 @@ impl Config {
             share_out_dir: false,
             restore_hardlink: true,
             build_servers: Vec::new(),
+            elsewhere: Default::default(),
             store_hardlink: None,
             share_workspace_root: false,
             build_script_execution: false,
@@ -1283,6 +1345,28 @@ impl Config {
             linker: Default::default(),
         }
     }
+}
+
+/// When whole Cargo commands run on another machine, and how they get there.
+/// The default hands over nothing.
+#[derive(Debug, Clone, Default)]
+pub struct ElsewhereSettings {
+    /// Whether commands may leave this machine.
+    pub enabled: bool,
+    /// The runner and its first arguments.
+    pub command: Vec<String>,
+    /// Patterns for `host/owner/name` of the projects that may go.
+    pub projects: Vec<String>,
+    /// Load for each CPU from which on commands go.
+    pub min_load: f64,
+    /// A command that last took less stays.
+    pub min_duration: Duration,
+    /// Commands that may be away at the same time.
+    pub max_jobs: u64,
+    /// CPUs for a command that has to run here after all.
+    pub local_cpus: u64,
+    /// Further environment variables to send.
+    pub env: Vec<String>,
 }
 
 /// How real compilations draw from the machine-wide permit pool.
@@ -1367,13 +1451,15 @@ impl SchedulerPriority {
 }
 
 impl std::str::FromStr for SchedulerPriority {
-    type Err = eyre::Report;
+    type Err = jdx_err::Report;
 
     fn from_str(value: &str) -> Result<Self> {
         match value {
             "normal" => Ok(Self::Normal),
             "low" => Ok(Self::Low),
-            other => Err(eyre::eyre!("priority must be normal or low, not {other:?}")),
+            other => Err(jdx_err::err!(
+                "priority must be normal or low, not {other:?}"
+            )),
         }
     }
 }
@@ -1662,7 +1748,7 @@ impl SummaryStyle {
 }
 
 impl std::str::FromStr for SummaryStyle {
-    type Err = eyre::Report;
+    type Err = jdx_err::Report;
 
     fn from_str(value: &str) -> Result<Self> {
         match value {
@@ -1671,7 +1757,7 @@ impl std::str::FromStr for SummaryStyle {
             "short" => Ok(Self::Short),
             "ci" => Ok(Self::Ci),
             "full" => Ok(Self::Full),
-            other => Err(eyre::eyre!(
+            other => Err(jdx_err::err!(
                 "summary must be auto, off, short, ci, or full, not {other:?}"
             )),
         }
@@ -1693,14 +1779,14 @@ pub(crate) enum SavingsStyle {
 }
 
 impl std::str::FromStr for SavingsStyle {
-    type Err = eyre::Report;
+    type Err = jdx_err::Report;
 
     fn from_str(value: &str) -> Result<Self> {
         match value {
             "quips" => Ok(Self::Quips),
             "plain" => Ok(Self::Plain),
             "off" => Ok(Self::Off),
-            other => Err(eyre::eyre!(
+            other => Err(jdx_err::err!(
                 "savings must be quips, plain, or off, not {other:?}"
             )),
         }
@@ -1823,7 +1909,7 @@ impl Config {
         if let Some(file) = file {
             layers = layers.then(file);
         }
-        let resolved = usage_config::resolve(RawConfig::SETTINGS_REGISTRY, layers)?;
+        let resolved = resolve_layers(layers)?;
         let mut removed_incremental_cap = false;
         let warnings = resolved
             .warnings
@@ -1874,7 +1960,7 @@ impl Config {
         measure_cpus: impl Fn() -> u64,
     ) -> Result<(Self, CliSettings)> {
         let cache_dir = raw.cache_dir.or_else(default_cache_dir).ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "could not determine a cache directory; set MBX_CACHE_DIR or `mbx settings set cache_dir <path>`"
             )
         })?;
@@ -1888,7 +1974,7 @@ impl Config {
                         Component::CurDir => (),
                         Component::ParentDir if relative.pop() => (),
                         _ => {
-                            return Err(eyre::eyre!(
+                            return Err(jdx_err::err!(
                                 "relative paths must stay beneath cache_dir; \
                                  use an absolute path for a directory outside the cache"
                             )
@@ -1897,7 +1983,7 @@ impl Config {
                     }
                 }
                 if relative.as_os_str().is_empty() {
-                    return Err(eyre::eyre!(
+                    return Err(jdx_err::err!(
                         "relative paths must name a directory beneath cache_dir"
                     )
                     .wrap_err(Invalid("shims_dir")));
@@ -2041,7 +2127,7 @@ impl Config {
             .ok()
             .filter(|level| validate_s3_compression_level(*level).is_ok())
             .ok_or_else(|| {
-                eyre::eyre!("expected {MIN_S3_COMPRESSION_LEVEL}–{MAX_S3_COMPRESSION_LEVEL}")
+                jdx_err::err!("expected {MIN_S3_COMPRESSION_LEVEL}–{MAX_S3_COMPRESSION_LEVEL}")
                     .wrap_err(Invalid("remote.s3_compression_level"))
             })?;
         let http = HttpSettings {
@@ -2072,12 +2158,13 @@ impl Config {
                 .ok()
                 .filter(|cpus| *cpus > 0)
                 .ok_or_else(|| {
-                    eyre::eyre!("must be a positive count").wrap_err(Invalid("scheduler.cpus"))
+                    jdx_err::err!("must be a positive count").wrap_err(Invalid("scheduler.cpus"))
                 })?,
             None => measure_cpus().max(1),
         };
         let scheduler_reserve_cpus = u64::try_from(raw.scheduler.reserve_cpus).map_err(|_| {
-            eyre::eyre!("must be a non-negative count").wrap_err(Invalid("scheduler.reserve_cpus"))
+            jdx_err::err!("must be a non-negative count")
+                .wrap_err(Invalid("scheduler.reserve_cpus"))
         })?;
         let scheduler_memory = match raw.scheduler.memory.as_deref() {
             Some(value) => parse_optional_byte_size(value).wrap_err(Invalid("scheduler.memory"))?,
@@ -2109,6 +2196,46 @@ impl Config {
             suspend: raw.scheduler.suspend,
             cgroup_root: raw.scheduler.cgroup_root,
         };
+        let list = |values: Option<Vec<String>>| {
+            values
+                .unwrap_or_default()
+                .into_iter()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let elsewhere = ElsewhereSettings {
+            enabled: raw.elsewhere.enabled,
+            // An empty argument can have a meaning, but a program needs a name.
+            command: raw
+                .elsewhere
+                .command
+                .filter(|command| command.first().is_some_and(|name| !name.trim().is_empty()))
+                .unwrap_or_default(),
+            projects: list(raw.elsewhere.projects),
+            min_load: Some(raw.elsewhere.min_load)
+                .filter(|load| *load >= 0.0)
+                .ok_or_else(|| {
+                    jdx_err::err!("must not be negative").wrap_err(Invalid("elsewhere.min_load"))
+                })?,
+            min_duration: parse_duration(&raw.elsewhere.min_duration)
+                .wrap_err(Invalid("elsewhere.min_duration"))?,
+            max_jobs: u64::try_from(raw.elsewhere.max_jobs).map_err(|_| {
+                jdx_err::err!("must be a non-negative count")
+                    .wrap_err(Invalid("elsewhere.max_jobs"))
+            })?,
+            local_cpus: match raw.elsewhere.local_cpus {
+                Some(cpus) => u64::try_from(cpus)
+                    .ok()
+                    .filter(|cpus| *cpus > 0)
+                    .ok_or_else(|| {
+                        jdx_err::err!("must be a positive count")
+                            .wrap_err(Invalid("elsewhere.local_cpus"))
+                    })?,
+                None => (crate::util::machine_cpus() / 4).max(1),
+            },
+            env: list(raw.elsewhere.env),
+        };
         // Checked here rather than when a build picks its linker, so
         // `mbx settings set` refuses a selector no build could use.
         crate::managed_linker::validate_selector(&raw.linker.default)
@@ -2126,6 +2253,7 @@ impl Config {
             gc,
             target,
             scheduler,
+            elsewhere,
             linker: LinkerSettings {
                 default: raw.linker.default,
                 profiles: linker_profiles,
@@ -2136,7 +2264,7 @@ impl Config {
                 .ok()
                 .filter(|rate| *rate <= 100)
                 .ok_or_else(|| {
-                    eyre::eyre!("expected 0–100").wrap_err(Invalid("verify_sample_rate"))
+                    jdx_err::err!("expected 0–100").wrap_err(Invalid("verify_sample_rate"))
                 })?,
             incremental: raw.incremental,
             eager_incremental: raw.eager_incremental,
@@ -2237,12 +2365,12 @@ impl Config {
                 }
                 let table = value
                     .as_table()
-                    .ok_or_else(|| eyre::eyre!("{}.linker must be a table", path.display()))?;
+                    .ok_or_else(|| jdx_err::err!("{}.linker must be a table", path.display()))?;
                 for (linker_key, value) in table.iter() {
                     match linker_key {
                         "default" => {
                             let selection = value.as_str().ok_or_else(|| {
-                                eyre::eyre!("{}.linker.default must be a string", path.display())
+                                jdx_err::err!("{}.linker.default must be a string", path.display())
                             })?;
                             crate::managed_linker::validate_workspace_selector(selection)
                                 .wrap_err_with(|| {
@@ -2267,10 +2395,30 @@ impl Config {
                 }
                 continue;
             }
+            if key == "elsewhere" {
+                let table = value
+                    .as_table()
+                    .ok_or_else(|| jdx_err::err!("{}.elsewhere must be a table", path.display()))?;
+                for (elsewhere_key, value) in table.iter() {
+                    match elsewhere_key {
+                        "enabled" if environment_contains("MBX_ELSEWHERE") => {}
+                        "enabled" => {
+                            self.elsewhere.enabled =
+                                workspace_bool(&path, "elsewhere.enabled", value)?;
+                        }
+                        // A checkout must not choose a program for mbx to run.
+                        _ => bail!(
+                            "{} contains unsupported workspace setting \"elsewhere.{elsewhere_key}\"; only elsewhere.enabled is allowed",
+                            path.display()
+                        ),
+                    }
+                }
+                continue;
+            }
             if key == "scheduler" {
                 let table = value
                     .as_table()
-                    .ok_or_else(|| eyre::eyre!("{}.scheduler must be a table", path.display()))?;
+                    .ok_or_else(|| jdx_err::err!("{}.scheduler must be a table", path.display()))?;
                 for (scheduler_key, value) in table.iter() {
                     let setting = format!("scheduler.{scheduler_key}");
                     match scheduler_key {
@@ -2286,7 +2434,7 @@ impl Config {
                         }
                         "memory" if !environment_contains("MBX_SCHEDULER_MEMORY") => {
                             let memory = value.as_str().ok_or_else(|| {
-                                eyre::eyre!("{}.{} must be a string", path.display(), setting)
+                                jdx_err::err!("{}.{} must be a string", path.display(), setting)
                             })?;
                             self.scheduler.memory_bytes = parse_optional_byte_size(memory)
                                 .wrap_err_with(|| {
@@ -2296,7 +2444,7 @@ impl Config {
                         }
                         "priority" if !environment_contains("MBX_SCHEDULER_PRIORITY") => {
                             let priority = value.as_str().ok_or_else(|| {
-                                eyre::eyre!("{}.{} must be a string", path.display(), setting)
+                                jdx_err::err!("{}.{} must be a string", path.display(), setting)
                             })?;
                             self.scheduler.priority = priority.parse().wrap_err_with(|| {
                                 format!("invalid {}.{setting}", path.display())
@@ -2337,7 +2485,7 @@ impl Config {
             }
             let value = value
                 .as_bool()
-                .ok_or_else(|| eyre::eyre!("{}.{} must be a boolean", path.display(), key))?;
+                .ok_or_else(|| jdx_err::err!("{}.{} must be a boolean", path.display(), key))?;
             match key {
                 "incremental" if !environment_contains("MBX_INCREMENTAL") => {
                     self.incremental = value;
@@ -2423,7 +2571,7 @@ impl Config {
 fn workspace_bool(path: &Path, setting: &str, value: &toml_edit::Item) -> Result<bool> {
     value
         .as_bool()
-        .ok_or_else(|| eyre::eyre!("{}.{} must be a boolean", path.display(), setting))
+        .ok_or_else(|| jdx_err::err!("{}.{} must be a boolean", path.display(), setting))
 }
 
 fn workspace_linker_profiles(
@@ -2432,11 +2580,11 @@ fn workspace_linker_profiles(
 ) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
     let profiles = value
         .as_table()
-        .ok_or_else(|| eyre::eyre!("{}.linker.profiles must be a table", path.display()))?;
+        .ok_or_else(|| jdx_err::err!("{}.linker.profiles must be a table", path.display()))?;
     let mut resolved = BTreeMap::new();
     for (profile, targets) in profiles {
         let targets = targets.as_table().ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "{}.linker.profiles.{profile} must be a table of target selectors",
                 path.display()
             )
@@ -2444,7 +2592,7 @@ fn workspace_linker_profiles(
         let mut selections = BTreeMap::new();
         for (target, selection) in targets {
             let selection = selection.as_str().ok_or_else(|| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "{}.linker.profiles.{profile}.{target} must be a string",
                     path.display()
                 )
@@ -2478,7 +2626,7 @@ fn workspace_count(
         } else {
             "positive"
         };
-        eyre::eyre!(
+        jdx_err::err!(
             "{}.{} must be a {requirement} count",
             path.display(),
             setting
@@ -2496,7 +2644,7 @@ fn parse_byte_size(value: &str) -> Result<u64> {
         .trim()
         .parse::<ByteSize>()
         .map(|size| size.as_u64())
-        .map_err(|error| eyre::eyre!(error))
+        .map_err(|error| jdx_err::err!(error))
 }
 
 /// The spelling that turns a limit off outright.
@@ -2517,7 +2665,7 @@ fn is_no_limit(value: &str) -> bool {
 /// settings accept it and `bytesize` would otherwise blame a float.
 fn parse_store_budget(value: &str) -> Result<u64> {
     if is_no_limit(value) {
-        eyre::bail!("the action store budget cannot be disabled; set a size such as 20GiB");
+        jdx_err::bail!("the action store budget cannot be disabled; set a size such as 20GiB");
     }
     parse_byte_size(value)
 }
@@ -2548,7 +2696,7 @@ fn checkout_patterns(entries: Option<&[String]>, home: Option<PathBuf>) -> Resul
             let path = match entry.strip_prefix('~') {
                 Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
                     let Some(home) = home.clone() else {
-                        eyre::bail!("{entry:?} starts with ~, but there is no home directory");
+                        jdx_err::bail!("{entry:?} starts with ~, but there is no home directory");
                     };
                     std::fs::canonicalize(&home)
                         .unwrap_or(home)
@@ -2610,15 +2758,15 @@ fn is_retired_setting(warning: &usage_config::Warning) -> bool {
 /// Resolved a second time rather than threaded through, because only a
 /// failing load pays for it and the resolution itself has no side effects.
 fn with_repair_hints(
-    error: eyre::Report,
+    error: jdx_err::Report,
     env: &EnvLayer,
     file: Option<&FileLayer>,
-) -> eyre::Report {
+) -> jdx_err::Report {
     let mut layers = Layers::new().then(env);
     if let Some(file) = file {
         layers = layers.then(file);
     }
-    let Ok(resolved) = usage_config::resolve(RawConfig::SETTINGS_REGISTRY, layers) else {
+    let Ok(resolved) = resolve_layers(layers) else {
         return error;
     };
     let warnings = resolved
@@ -2653,7 +2801,7 @@ fn with_repair_hints(
     if hints.is_empty() {
         return error;
     }
-    eyre::eyre!("{error:#}\n{}", hints.join("\n"))
+    jdx_err::err!("{error:#}\n{}", hints.join("\n"))
 }
 
 /// How to change a value that came from `origin`, for the setting `key`.
@@ -2690,6 +2838,21 @@ pub(crate) fn resolve_file_settings() -> Result<usage_config::Resolved> {
     resolve_settings_from(None)
 }
 
+// Both TOML parsers put the location on the first line and quote the
+// offending source below it. That excerpt can contain remote.token.
+pub(crate) fn config_error_header(message: &str) -> &str {
+    message.lines().next().unwrap_or_default()
+}
+
+fn resolve_layers(layers: Layers<'_>) -> Result<usage_config::Resolved> {
+    // The file layer has already formatted the parser error as a string.
+    usage_config::resolve(settings_registry(), layers).map_err(
+        |usage_config::LayerError::Unreadable { source, why }| {
+            jdx_err::err!("could not read {source}: {}", config_error_header(&why))
+        },
+    )
+}
+
 fn resolve_settings_from(env: Option<&EnvLayer>) -> Result<usage_config::Resolved> {
     let mut layers = Layers::new();
     if let Some(env) = env {
@@ -2699,7 +2862,7 @@ fn resolve_settings_from(env: Option<&EnvLayer>) -> Result<usage_config::Resolve
     if let Some(file) = &file {
         layers = layers.then(file);
     }
-    Ok(usage_config::resolve(settings_registry(), layers)?)
+    resolve_layers(layers)
 }
 
 /// Check that `contents` would be a valid global configuration file at `path`,

@@ -9,7 +9,7 @@ use crate::build_server::inputs as build_server;
 use crate::config::{Config, RetentionSettings};
 use crate::rotating_log::{MAX_BYTES, RotatingLog};
 use crate::{incremental, out_dir, store, target};
-use eyre::Result;
+use jdx_err::Result;
 use serde::Serialize;
 use std::path::Path;
 

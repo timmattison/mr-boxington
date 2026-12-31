@@ -11,13 +11,14 @@ use super::{
 };
 use crate::config::Config;
 use crate::scheduler::{Admission, Demand};
-use eyre::{Result, WrapErr, bail, ensure, eyre};
+use jdx_err::{Result, WrapErr, bail, ensure, err};
 use mbx_cache_core::CacheDigest;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -147,7 +148,7 @@ pub(crate) fn serve(config: &Config, input_budget: Option<u64>) -> Result<ExitCo
         } else {
             return error;
         };
-        eyre!(
+        err!(
             "the client {stopped} nothing for {} seconds",
             CLIENT_QUIET_FOR.as_secs()
         )
@@ -746,6 +747,81 @@ fn validate(execute: &Execute) -> Result<()> {
             && execute.symlinks.iter().all(|(path, _)| inside(path)),
         "the request names a path outside its directories"
     );
+    // The links are made one after another, so one named through another would
+    // be made wherever that one leads, which can be outside the sandbox.
+    // Everything else is in place before the first link is.
+    let links: HashSet<&Path> = execute
+        .symlinks
+        .iter()
+        .map(|(path, _)| path.as_path())
+        .collect();
+    ensure!(
+        links
+            .iter()
+            .all(|path| path.ancestors().skip(1).all(|above| !links.contains(above))),
+        "the request names a link through another link"
+    );
+    Ok(())
+}
+
+/// Have bubblewrap set these variables for the compiler.
+///
+/// They go through a file only bubblewrap is given, because every user of this
+/// machine can read a command line. bubblewrap closes it before it starts the
+/// compiler.
+fn pass_environment(command: &mut Command, environment: &[(String, String)]) -> Result<()> {
+    use std::os::fd::FromRawFd;
+
+    let mut arguments = Vec::new();
+    for argument in environment
+        .iter()
+        .flat_map(|(name, value)| ["--setenv", name, value])
+    {
+        // One would end the argument, and what follows it would be an option
+        // to bubblewrap.
+        ensure!(
+            !argument.contains('\0'),
+            "a variable in the request contains a NUL byte"
+        );
+        arguments.extend_from_slice(argument.as_bytes());
+        arguments.push(0);
+    }
+    if arguments.is_empty() {
+        return Ok(());
+    }
+    // Not `libc::memfd_create`: glibc has that only since 2.27, and the release
+    // binaries are linked against an older one.
+    // SAFETY: the name is a NUL-terminated string that lives for the call.
+    let descriptor = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            c"mbx-environment".as_ptr(),
+            libc::MFD_CLOEXEC,
+        )
+    };
+    if descriptor < 0 {
+        return Err(std::io::Error::last_os_error())
+            .wrap_err("failed to create a file for the compiler's environment");
+    }
+    // SAFETY: the kernel just returned this descriptor and nothing else owns
+    // it.
+    let mut file = unsafe { std::fs::File::from_raw_fd(descriptor as std::os::fd::RawFd) };
+    file.write_all(&arguments)?;
+    command.arg("--args").arg(descriptor.to_string());
+    // Rewound for each start, since bubblewrap reads through this same offset.
+    // SAFETY: both calls are async-signal-safe and take no pointers here. The
+    // closure owns the file, so the descriptor is open for as long as the
+    // command can be started.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::lseek(file.as_raw_fd(), 0, libc::SEEK_SET) < 0
+                || libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     Ok(())
 }
 
@@ -777,7 +853,7 @@ impl Sandbox<'_> {
                     .ok()
                     .map(|rest| self.root(index).join(rest))
             })
-            .ok_or_else(|| eyre!("{} is outside the request's directories", path.display()))
+            .ok_or_else(|| err!("{} is outside the request's directories", path.display()))
     }
 
     fn is_writable(&self, path: &Path) -> bool {
@@ -889,9 +965,7 @@ impl Sandbox<'_> {
     fn command(&self, toolchain: &Toolchain, environment: &[(String, String)]) -> Result<Command> {
         let mut command = Command::new("bwrap");
         command.args(["--unshare-pid", "--die-with-parent", "--clearenv"]);
-        for (name, value) in environment {
-            command.arg("--setenv").arg(name).arg(value);
-        }
+        pass_environment(&mut command, environment)?;
         for name in SYSTEM_DIRECTORIES {
             let path = Path::new("/").join(name);
             if let Ok(target) = std::fs::read_link(&path) {
@@ -1115,7 +1189,7 @@ fn link_or_copy(source: &Path, destination: &Path) -> bool {
 fn copy_whole(source: &Path, destination: &Path) -> Result<()> {
     let directory = destination
         .parent()
-        .ok_or_else(|| eyre!("path has no parent"))?;
+        .ok_or_else(|| err!("path has no parent"))?;
     let temporary = tempfile::NamedTempFile::new_in(directory)?;
     std::fs::copy(source, temporary.path())?;
     temporary.persist(destination)?;
@@ -1239,7 +1313,7 @@ fn touch(path: &Path) {
 }
 
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    let directory = path.parent().ok_or_else(|| eyre!("path has no parent"))?;
+    let directory = path.parent().ok_or_else(|| err!("path has no parent"))?;
     std::fs::create_dir_all(directory)?;
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     temporary.write_all(bytes)?;

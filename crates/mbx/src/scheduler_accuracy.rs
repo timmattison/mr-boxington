@@ -230,7 +230,7 @@ fn append(dir: &Path, mut observation: Observation) -> Result<()> {
     }
     let mut line = serde_json::to_vec(&observation)?;
     line.push(b'\n');
-    eyre::ensure!(line.len() < 1024, "observation exceeds line size limit");
+    jdx_err::ensure!(line.len() < 1024, "observation exceeds line size limit");
     LOG.append(dir, &line)
 }
 

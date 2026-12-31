@@ -5,8 +5,8 @@ use crate::{
     RemoteCacheClient, RemoteCacheMode, RustcMetadata, TaskActionManifest, blob_pack_chunk,
     canonical_json, is_remote_unreachable, was_skipped_as_unreachable,
 };
-use eyre::{Context, Result, bail};
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream};
+use jdx_err::{Context, Result, bail};
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -371,17 +371,9 @@ fn parse_action_diagnostic(
 }
 
 fn atomic_saturating_add(target: &AtomicU64, value: u64) {
-    // `fetch_update` is deprecated from Rust 1.99, and its replacement
-    // `try_update` is newer than the MSRV, so spell out the same loop.
-    let mut current = target.load(Ordering::Relaxed);
-    while let Err(actual) = target.compare_exchange_weak(
-        current,
-        current.saturating_add(value),
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-    ) {
-        current = actual;
-    }
+    target.update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        current.saturating_add(value)
+    });
 }
 
 fn queue_prefetch_digest(
@@ -466,6 +458,10 @@ pub struct CacheAgent {
     /// Blobs the remote cache was asked for and no longer holds.
     absent_remote_blobs: Arc<Mutex<BTreeSet<CacheDigest>>>,
     pending_remote_actions: Arc<Mutex<BTreeMap<CacheDigest, RemoteActionResult>>>,
+    /// Every result the remote cache served this session. Unlike
+    /// `pending_remote_actions` an entry outlives its first use: it is the
+    /// proof that a task manifest may name an action nothing here uploaded.
+    served_remote_actions: Arc<Mutex<BTreeMap<CacheDigest, RemoteActionResult>>>,
     /// Results this session wrote to the local store and has not had a hit
     /// on yet. A record written just now looks recently used, but the objects
     /// it shares with older results may not have been, so the first hit on
@@ -879,14 +875,15 @@ fn remote_publication_precedence(
     (required, fallbacks)
 }
 
-/// Combine baseline provenance with this queue's observed upload outcomes.
-/// A held action is proven only when it is absent from the failed set.
+/// Combine baseline provenance with what this session saw of the remote: the
+/// actions its queue uploaded and the ones the remote served. An action whose
+/// upload failed is unpublished either way.
 fn unpublished_task_actions(
     mut unproven: BTreeSet<CacheDigest>,
-    held: &BTreeSet<CacheDigest>,
+    proven: &BTreeSet<CacheDigest>,
     failed: BTreeSet<CacheDigest>,
 ) -> BTreeSet<CacheDigest> {
-    unproven.retain(|action| !held.contains(action));
+    unproven.retain(|action| !proven.contains(action));
     unproven.extend(failed);
     unproven
 }
@@ -1142,6 +1139,7 @@ impl CacheAgent {
             budget_refused_blobs: Arc::new(Mutex::new(BTreeSet::new())),
             absent_remote_blobs: Arc::default(),
             pending_remote_actions: Arc::new(Mutex::new(BTreeMap::new())),
+            served_remote_actions: Arc::default(),
             stored_results: Arc::new(Mutex::new(BTreeSet::new())),
             first_uses: Arc::default(),
             remote_transfers,
@@ -1286,7 +1284,7 @@ impl CacheAgent {
         loop {
             let next = current
                 .checked_add(bytes)
-                .ok_or_else(|| eyre::eyre!("remote cache download budget overflowed"))?;
+                .ok_or_else(|| jdx_err::err!("remote cache download budget overflowed"))?;
             if next > ceiling {
                 return Err(DownloadBudgetExceeded {
                     requested: bytes,
@@ -1345,7 +1343,7 @@ impl CacheAgent {
     /// Whether `error` says the remote cache does not hold `digest`, in which
     /// case it is remembered for the summary and the caller warns of nothing:
     /// what needed the blob is a miss.
-    fn noted_as_absent(&self, digest: &CacheDigest, error: &eyre::Report) -> bool {
+    fn noted_as_absent(&self, digest: &CacheDigest, error: &jdx_err::Report) -> bool {
         if error.downcast_ref::<crate::RemoteBlobAbsent>().is_none() {
             return false;
         }
@@ -1355,6 +1353,45 @@ impl CacheAgent {
             .unwrap()
             .insert(digest.clone());
         true
+    }
+
+    /// Keep a result the remote cache served, for the lookups and the task
+    /// manifest that come after it.
+    fn remember_remote_action(&self, result: &RemoteActionResult) {
+        self.pending_remote_actions
+            .lock()
+            .unwrap()
+            .insert(result.action.clone(), result.clone());
+        self.served_remote_actions
+            .lock()
+            .unwrap()
+            .insert(result.action.clone(), result.clone());
+    }
+
+    /// Which of `actions` the remote cache served a result for this session,
+    /// leaving out a result that names a blob the remote no longer holds. Once
+    /// any blob is known to be gone, a result not fully read here is left out
+    /// too, because what it names cannot be checked.
+    fn remotely_served_actions(&self, actions: &[CacheDigest]) -> BTreeSet<CacheDigest> {
+        let absent = self.absent_remote_blobs.lock().unwrap().clone();
+        let served: Vec<RemoteActionResult> = {
+            let served = self.served_remote_actions.lock().unwrap();
+            actions
+                .iter()
+                .filter_map(|action| served.get(action).cloned())
+                .collect()
+        };
+        served
+            .into_iter()
+            .filter(|result| {
+                absent.is_empty()
+                    || self
+                        .actions
+                        .all_named_objects(result)
+                        .is_some_and(|named| named.iter().all(|digest| !absent.contains(digest)))
+            })
+            .map(|result| result.action)
+            .collect()
     }
 
     /// The earlier records for `result`'s action that name a blob the remote
@@ -1863,7 +1900,7 @@ impl CacheAgent {
             let mut runs = self.task_actions.lock().unwrap();
             let state = runs
                 .get(run)
-                .ok_or_else(|| eyre::eyre!("task action manifest baseline was not loaded"))?;
+                .ok_or_else(|| jdx_err::err!("task action manifest baseline was not loaded"))?;
             if !state.baseline_loaded {
                 bail!("task action manifest baseline was not loaded");
             }
@@ -2004,17 +2041,22 @@ impl CacheAgent {
             // reach the remote cache before the results a reader would then go
             // looking for -- nor name a result that never got there at all.
             let mut manifest = manifest;
-            let (held, failed) = if let Some(uploads) = &self.uploads {
+            let (proven, failed) = if let Some(uploads) = &self.uploads {
                 let actions: Vec<CacheDigest> = manifest
                     .predictions
                     .iter()
                     .map(|prediction| prediction.action.clone())
                     .collect();
-                uploads.wait_for_action_outcomes(&actions).await
+                let (mut proven, failed) = uploads.wait_for_action_outcomes(&actions).await;
+                // A compile that finds a result already published for its key
+                // keeps that one and uploads nothing, so no upload vouches for
+                // it. The remote having served it does.
+                proven.extend(self.remotely_served_actions(&actions));
+                (proven, failed)
             } else {
                 (BTreeSet::new(), BTreeSet::new())
             };
-            let proven_uploads = held.difference(&failed).cloned().collect();
+            let proven_uploads = proven.difference(&failed).cloned().collect();
             let (withhold_candidates, replaced, unpublished) =
                 if let Some(remote_predictions) = &state.remote_predictions {
                     let unproven_predictions =
@@ -2022,15 +2064,16 @@ impl CacheAgent {
                     let unproven = unproven_predictions.values().cloned().collect();
                     let candidates = unproven_predictions.keys().cloned().collect();
                     let replaced = replaced_task_predictions(remote_predictions, &candidates);
-                    // A successful upload by this queue proves an otherwise
-                    // local-only value is now safe to advertise.
-                    let unpublished = unpublished_task_actions(unproven, &held, failed.clone());
+                    // A successful upload by this queue, or a result the
+                    // remote served, proves an otherwise local-only value is
+                    // now safe to advertise.
+                    let unpublished = unpublished_task_actions(unproven, &proven, failed.clone());
                     (candidates, replaced, unpublished)
                 } else {
                     // Unknown provenance must not turn an inherited baseline
                     // into thousands of false negatives. Still withhold values
-                    // this run actually changed unless its own upload proves
-                    // them publishable.
+                    // this run actually changed unless its own upload or a
+                    // result the remote served proves them publishable.
                     let candidates: BTreeSet<_> = state
                         .changed_predictions
                         .keys()
@@ -2048,7 +2091,7 @@ impl CacheAgent {
                         .filter(|prediction| candidates.contains(&prediction.invocation))
                         .map(|prediction| prediction.action.clone())
                         .collect();
-                    let unpublished = unpublished_task_actions(unproven, &held, failed.clone());
+                    let unpublished = unpublished_task_actions(unproven, &proven, failed.clone());
                     (candidates, Vec::new(), unpublished)
                 };
             let prediction_count = manifest.predictions.len();
@@ -2893,7 +2936,7 @@ impl CacheAgent {
                 pins,
             } => self.store_executable_identity(executable, environment, stdout, pins),
             AgentRequest::Hello { .. } => {
-                Err(eyre::eyre!("hello is only valid as the first request"))
+                Err(jdx_err::err!("hello is only valid as the first request"))
             }
         };
         result.unwrap_or_else(|error| AgentResponse::Error {
@@ -3023,7 +3066,7 @@ impl CacheAgent {
     /// Warn the first time this session's store refuses an object to keep
     /// its free-space reserve. Later refusals say nothing: the first one
     /// already told the user every result after it may go unstored.
-    fn report_space_refusal(&self, error: &eyre::Report) {
+    fn report_space_refusal(&self, error: &jdx_err::Report) {
         let Some(refused) = error.downcast_ref::<crate::StoreSpaceRefused>() else {
             return;
         };
@@ -3193,10 +3236,7 @@ impl CacheAgent {
         let _permit = self.remote_transfers.acquire().await?;
         match self.get_remote_action_result(remote, action).await {
             Ok(Some(result)) => {
-                self.pending_remote_actions
-                    .lock()
-                    .unwrap()
-                    .insert(action.clone(), result.clone());
+                self.remember_remote_action(&result);
                 Ok(AgentResponse::ActionResult {
                     result: Some(result),
                 })
@@ -3355,7 +3395,7 @@ impl CacheAgent {
     ///
     /// Returns whether the failure is still to be reported, which one caused
     /// by the remote being unreachable is not.
-    fn note_remote_failure(&self, error: &eyre::Report) -> bool {
+    fn note_remote_failure(&self, error: &jdx_err::Report) -> bool {
         if self.reported_as_unreachable(error) {
             return false;
         }
@@ -3373,7 +3413,7 @@ impl CacheAgent {
     /// it was never attempted because the outage was already known, and as a
     /// failure if it was sent and failed, as the one that showed the outage
     /// was.
-    fn reported_as_unreachable(&self, error: &eyre::Report) -> bool {
+    fn reported_as_unreachable(&self, error: &jdx_err::Report) -> bool {
         if !is_remote_unreachable(error) {
             return false;
         }
@@ -3416,7 +3456,7 @@ impl CacheAgent {
                     .unwrap()
                     .remove(action)
                     .ok_or_else(|| {
-                        eyre::eyre!("cannot record a hit for a missing action result")
+                        jdx_err::err!("cannot record a hit for a missing action result")
                     })?;
                 self.actions.store(&result)?;
                 (result, true, true)
@@ -4186,7 +4226,7 @@ impl CacheAgent {
         let mut reader = BufReader::new(reader);
         let hello = read_request(&mut reader)
             .await?
-            .ok_or_else(|| eyre::eyre!("connection closed before the agent handshake"))?;
+            .ok_or_else(|| jdx_err::err!("connection closed before the agent handshake"))?;
         let request: AgentRequest = serde_json::from_str(&hello)?;
         match request {
             AgentRequest::Hello {

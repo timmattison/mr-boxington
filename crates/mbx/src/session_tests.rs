@@ -284,6 +284,7 @@ fn test_config(cache_dir: &Path) -> Config {
         share_out_dir: false,
         restore_hardlink: true,
         build_servers: Vec::new(),
+        elsewhere: Default::default(),
         store_hardlink: None,
         share_workspace_root: false,
         build_script_execution: false,
@@ -793,7 +794,7 @@ async fn concurrent_sessions_can_install_shared_cc_shims() {
                 .map(|(shim, _)| shim.clone())
                 .unwrap();
             session.finish().await?;
-            Ok::<_, eyre::Report>(shim)
+            Ok::<_, jdx_err::Report>(shim)
         });
     }
 
@@ -2015,7 +2016,7 @@ fn a_bypass_is_classified_by_its_reason() {
         assert_eq!(classified, bypass);
         assert_eq!(classified.skip_reason(), skip_reason);
     }
-    assert_eq!(classify_bypass(&eyre::eyre!("unknown")), Bypass::Other);
+    assert_eq!(classify_bypass(&jdx_err::err!("unknown")), Bypass::Other);
 }
 
 #[test]

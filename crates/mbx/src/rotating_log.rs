@@ -1,5 +1,5 @@
 //! JSON-lines logs that keep two generations of a limited size.
-use eyre::Result;
+use jdx_err::Result;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -87,7 +87,7 @@ fn write_line(file: &mut impl Write, line: &[u8]) -> Result<()> {
         // Do not retry the record. This newline is a separate append, so a
         // concurrent writer's line can still land before it and be lost.
         let _ = file.write(b"\n");
-        eyre::bail!("short write to an event log");
+        jdx_err::bail!("short write to an event log");
     }
     Ok(())
 }
