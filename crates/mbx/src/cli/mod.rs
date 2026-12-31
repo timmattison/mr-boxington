@@ -37,6 +37,7 @@ mod settings;
 mod setup;
 mod shim;
 mod stats;
+mod sweep_history;
 pub mod test_runner;
 mod tui;
 
@@ -370,8 +371,7 @@ pub fn run() -> Result<ExitCode> {
         }
         Commands::Gc(args) => gc::run(
             &config,
-            args.max_size
-                .map_or(config.gc.max_bytes, |requested| requested.as_u64()),
+            args.max_size.map(|requested| requested.as_u64()),
             args.dry_run,
             args.json,
             args.rustc_version.as_deref(),
@@ -510,3 +510,5 @@ mod reserve_tests;
 mod settings_tests;
 #[cfg(test)]
 mod setup_tests;
+#[cfg(test)]
+mod sweep_history_tests;

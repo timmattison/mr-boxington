@@ -41,6 +41,7 @@ These outputs are versioned JSON documents:
 - `mbx cache dir --json`
 - `mbx gc --json`
 - the build report written to the `MBX_STATS_REPORT` path
+- each line of the [history of collections](/managed-targets#collection-history)
 
 Fields are added compatibly, and a shape change bumps the version. Scripts
 should read the version field and parse the JSON. The `mbx[...]` stderr lines

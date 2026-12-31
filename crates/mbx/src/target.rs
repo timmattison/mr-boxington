@@ -228,6 +228,10 @@ pub(crate) struct CollectionOutcome {
     /// Files deleted, whatever they counted for: in removed directories and
     /// units, and in leftovers an interrupted collection moved aside.
     pub deleted_files: u64,
+    /// What the views and the leftovers held before anything was removed.
+    /// The removed bytes can be more than this lost, because they also count
+    /// units of target directories that mbx does not manage.
+    pub bytes_before: u64,
     pub remaining_bytes: u64,
     pub remaining_views: u64,
 }
@@ -2269,6 +2273,8 @@ pub(crate) fn collect_by(
     if !dry_run {
         prune_unused_locks(root);
     }
+    #[cfg(test)]
+    crate::pass_failure::check("targets")?;
     outcome
 }
 
@@ -2423,6 +2429,7 @@ fn collect_with(
             (crate::target_units::WriteTimes::default(), false),
         ));
     }
+    outcome.bytes_before = ledger.total();
     // A file a view still links stays counted there; a deletion that stops
     // partway leaves what survived in the remaining total.
     let mut leftovers = Removal::default();

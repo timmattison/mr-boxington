@@ -1,10 +1,17 @@
 //! Admission transitions, never retry polling. All failures are advisory.
 use super::*;
+use crate::rotating_log::{MAX_BYTES, RotatingLog};
 use std::io::{BufRead, BufReader};
 
 const FILE: &str = "decisions.jsonl";
 const PREVIOUS: &str = "decisions.jsonl.1";
 const LOCK: &str = "decisions.lock";
+const LOG: RotatingLog = RotatingLog {
+    file: FILE,
+    previous: PREVIOUS,
+    lock: Some(LOCK),
+    max_bytes: MAX_BYTES,
+};
 // Small transitions retain the observation log's sub-1 KiB bound. Admission
 // includes bounded overtake evidence and has a separate 4 KiB limit, including
 // its newline. This bounds record size, not regular-file write atomicity.
@@ -464,7 +471,7 @@ fn encode(mut event: Event) -> Result<Vec<u8>> {
 
 fn append(dir: &Path, event: Event) -> Result<()> {
     let line = encode(event)?;
-    accuracy::append_line(dir, FILE, PREVIOUS, LOCK, &line)
+    LOG.append(dir, &line)
 }
 
 #[derive(Debug, Default, Serialize)]

@@ -369,6 +369,7 @@ fn the_first_run_notice_states_the_resolved_caps() {
         min_free: None,
         max_growth_bytes: None,
         evict_executables_first: false,
+        cache_executables: true,
     };
 
     let notice = first_run_notice(&config, &retention, false);
@@ -403,6 +404,7 @@ fn the_first_run_notice_omits_limits_that_are_off() {
         min_free: None,
         max_growth_bytes: None,
         evict_executables_first: false,
+        cache_executables: true,
     };
 
     let notice = first_run_notice(&config, &retention, false);
