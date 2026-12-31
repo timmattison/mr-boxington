@@ -44,8 +44,15 @@ impl StoreWalk {
         self.ended = Some((self.read)(store).map_or(StoreUsage::Unavailable, StoreUsage::Known));
     }
 
+    /// Wait for the end of the walk that runs, if one runs.
+    pub(crate) fn wait(&mut self) {}
+
     /// The result of a walk that ended since the last call.
     pub(crate) fn take(&mut self) -> Option<StoreUsage> {
         self.ended.take()
     }
 }
+
+#[cfg(test)]
+#[path = "store_walk_tests.rs"]
+pub(crate) mod tests;

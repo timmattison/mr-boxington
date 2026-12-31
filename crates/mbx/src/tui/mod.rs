@@ -191,6 +191,7 @@ fn handle_key(app: &mut App, key: KeyEvent, area: Rect) -> bool {
 /// For a pipe, a CI log, or a quick look without taking over the terminal.
 fn snapshot(store: &Path) {
     let mut app = App::new(store, MAX_FOLLOWED);
+    app.wait_for_store();
     app.tick(MAX_FOLLOWED);
     println!("store: {}", store.display());
     if let Ok(stats) = app.store_usage.totals() {

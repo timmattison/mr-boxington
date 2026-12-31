@@ -208,7 +208,7 @@ impl App {
     }
 
     /// A dashboard that gets the store totals from `store_walk`.
-    fn with_store_walk(store: &Path, limit: usize, store_walk: StoreWalk) -> Self {
+    pub(super) fn with_store_walk(store: &Path, limit: usize, store_walk: StoreWalk) -> Self {
         let mut app = Self {
             store: store.to_path_buf(),
             tails: Vec::new(),
@@ -369,6 +369,13 @@ impl App {
             self.savings.since_secs,
             self.savings.freed_store_bytes,
         );
+    }
+
+    /// Wait for the store walk that runs. The next tick shows its totals.
+    ///
+    /// Only for a caller with no input to read.
+    pub(crate) fn wait_for_store(&mut self) {
+        self.store_walk.wait();
     }
 
     pub(crate) fn sessions(&self) -> impl Iterator<Item = &Session> {
