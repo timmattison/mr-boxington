@@ -219,8 +219,6 @@ impl From<&build_server::PruneOutcome> for Pass {
 }
 
 /// What a collection did to one class of the data that mbx keeps.
-///
-/// The default is a class that the collection could not measure.
 #[derive(Debug, Default, Serialize)]
 pub(super) struct Class {
     before_bytes: Option<u64>,
