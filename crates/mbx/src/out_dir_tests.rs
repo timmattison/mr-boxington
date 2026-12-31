@@ -285,11 +285,11 @@ fn unused_trees_are_collected_by_age_and_used_ones_kept() {
     // A staging directory a dead process left is finished off too, and counted.
     let staging = root.join(format!("{STAGING_PREFIX}abc-1"));
     write_tree(&staging, &[("generated.rs", b"half")]);
-    std::fs::File::options()
-        .read(true)
-        .open(&staging)
-        .ok()
-        .map(|file| file.set_times(std::fs::FileTimes::new().set_modified(long_ago)));
+    crate::filetime_compat::set_file_mtime(
+        &staging,
+        filetime::FileTime::from_system_time(long_ago),
+    )
+    .unwrap();
     let held = stats(&root).unwrap().remaining_bytes;
 
     let dry = collect(&root, None, Some(Duration::from_secs(24 * 60 * 60)), true).unwrap();
