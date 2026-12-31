@@ -10,6 +10,7 @@ const HANG: Duration = Duration::from_secs(60);
 /// A walk ends with the next result that the test sent.
 pub(crate) struct HeldWalks {
     started: Receiver<()>,
+    ended: Receiver<()>,
     /// `None` makes the worker panic.
     results: Sender<Option<Option<StoreStats>>>,
     clock: Arc<Mutex<Instant>>,
@@ -18,6 +19,7 @@ pub(crate) struct HeldWalks {
 impl HeldWalks {
     pub(crate) fn new() -> (Self, StoreWalk) {
         let (start, started) = channel();
+        let (end, ended) = channel();
         let (results, released) = channel();
         let released = Mutex::new(released);
         let caller = std::thread::current().id();
@@ -36,9 +38,17 @@ impl HeldWalks {
             result.expect("the test lost this worker")
         };
         let now = Arc::clone(&clock);
-        let walk = StoreWalk::new(read, move || *now.lock().unwrap());
+        let walk = StoreWalk::new(read, move || {
+            let time = *now.lock().unwrap();
+            // A worker reads the clock one time, at the end of its walk.
+            if std::thread::current().id() != caller {
+                let _ = end.send(());
+            }
+            time
+        });
         let held = Self {
             started,
+            ended,
             results,
             clock,
         };
@@ -95,7 +105,8 @@ fn the_store_rests_ten_times_as_long_as_a_walk_and_at_least_one_refresh() {
 fn a_worker_that_cannot_start_is_a_walk_that_failed() {
     let (walks, mut walk) = HeldWalks::new();
     let store = Path::new("/store");
-    walk.follow(Err(std::io::Error::other("no thread left")));
+    let now = (walk.now)();
+    walk.follow(now, Err(std::io::Error::other("no thread left")));
     assert!(matches!(walk.take(), Some(StoreUsage::Unavailable)));
 
     walks.release(Some(stats(1)));
@@ -103,6 +114,24 @@ fn a_worker_that_cannot_start_is_a_walk_that_failed() {
     walk.wait();
     assert_eq!(walks.started(), 0, "the store must rest after the failure");
     walks.advance(Duration::from_secs(2));
+    walk.start_if_due(store);
+    walk.wait();
+    assert_eq!(walks.started(), 1);
+}
+
+#[test]
+fn the_rest_counts_from_the_end_of_a_walk_and_not_from_the_look_at_it() {
+    let (walks, mut walk) = HeldWalks::new();
+    let store = Path::new("/store");
+    walk.start_if_due(store);
+    walks.wait_for_start();
+    walks.release(Some(stats(1)));
+    let ended = walks.ended.recv_timeout(HANG);
+    ended.expect("the worker must read the clock at the end of its walk");
+    walks.advance(Duration::from_secs(60));
+    walk.wait();
+
+    walks.release(Some(stats(1)));
     walk.start_if_due(store);
     walk.wait();
     assert_eq!(walks.started(), 1);

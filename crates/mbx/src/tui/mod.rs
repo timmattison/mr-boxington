@@ -41,10 +41,11 @@ use std::time::{Duration, Instant};
 /// nothing measurable.
 const TICK: Duration = Duration::from_millis(250);
 
-/// How often the store's own totals are re-read.
+/// How often the savings are re-read, and the least time between two walks of
+/// the store for its totals.
 ///
 /// These change when a sweep runs, not when a crate compiles, so they do not
-/// need a tick of their own.
+/// need a tick of their own. See `store_walk` for the walk.
 const STORE_REFRESH: Duration = Duration::from_secs(2);
 
 /// The most streams to follow at once.
