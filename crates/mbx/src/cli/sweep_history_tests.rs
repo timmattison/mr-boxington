@@ -241,6 +241,13 @@ fn a_line_gives_what_each_other_class_lost() {
         for (name, hours) in [("aa-oldest", 3), ("bb-older", 2), ("cc-newest", 1)] {
             build_server_input(&config, name, 100, Duration::from_secs(hours * 60 * 60));
         }
+        // A server that died left it. The size of the class leaves it out.
+        let sandbox =
+            build_server::work_dir(&build_server::state_dir(&config.cache_dir)).join("abandoned");
+        std::fs::create_dir_all(&sandbox).unwrap();
+        std::fs::write(sandbox.join("source.rs"), [0; 50]).unwrap();
+        crate::filetime_compat::set_file_mtime(&sandbox, filetime::FileTime::from_unix_time(1, 0))
+            .unwrap();
         let retention = RetentionSettings {
             target_max_bytes: Some(64),
             // A tenth of it is for the generated trees.
@@ -255,8 +262,10 @@ fn a_line_gives_what_each_other_class_lost() {
 
         let after = other_classes(&config);
         let line = &history(&config.store_dir())[0];
-        for (((class, before), (_, after)), count) in
-            before.into_iter().zip(after).zip([1, 1, 1, 2])
+        for (((class, before), (_, after)), (count, uncounted)) in before
+            .into_iter()
+            .zip(after)
+            .zip([(1, 0), (1, 0), (1, 0), (3, 50)])
         {
             assert!(before > after, "{class} lost something");
             assert_eq!(
@@ -265,7 +274,7 @@ fn a_line_gives_what_each_other_class_lost() {
                     "before_bytes": before,
                     "after_bytes": after,
                     "removed_count": count,
-                    "removed_bytes": before - after,
+                    "removed_bytes": before - after + uncounted,
                 }),
                 "{class}, automatic={automatic}"
             );
