@@ -1,0 +1,123 @@
+//! JSON-lines logs that keep two generations of a limited size.
+use eyre::Result;
+use std::io::Write;
+use std::path::Path;
+
+/// The size past which each log of mbx starts a new generation.
+pub(crate) const MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// One log, named relative to the directory that holds it.
+pub(crate) struct RotatingLog {
+    pub(crate) file: &'static str,
+    /// Where a full `file` goes. It replaces the generation before it.
+    pub(crate) previous: &'static str,
+    /// Taken without waiting before a rotation. `None` for a log whose writers
+    /// already hold a lock of their own.
+    pub(crate) lock: Option<&'static str>,
+    pub(crate) max_bytes: u64,
+}
+
+impl RotatingLog {
+    /// Append `line`, which ends with its newline, in a single O_APPEND write,
+    /// and rotate first when the file is full.
+    ///
+    /// Best effort: the caller decides what a line that was not written costs.
+    pub(crate) fn append(&self, dir: &Path, line: &[u8]) -> Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join(self.file);
+        if self.is_full(&path) {
+            self.rotate(dir, &path)?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        write_line(&mut file, line)
+    }
+
+    fn is_full(&self, path: &Path) -> bool {
+        std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > self.max_bytes)
+    }
+
+    fn rotate(&self, dir: &Path, path: &Path) -> Result<()> {
+        let mut lock = self
+            .lock
+            .map(|name| fslock::LockFile::open(&dir.join(name)))
+            .transpose()?;
+        let held = match &mut lock {
+            Some(lock) => lock.try_lock()?,
+            None => true,
+        };
+        // Another writer may have rotated the file before this one had the lock.
+        if held && self.is_full(path) {
+            // Replaces the previous generation. A writer that already opened
+            // the old inode can lose its line if another rotation overtakes it.
+            std::fs::rename(path, dir.join(self.previous))?;
+        }
+        Ok(())
+    }
+}
+
+fn write_line(file: &mut impl Write, line: &[u8]) -> Result<()> {
+    if file.write(line)? != line.len() {
+        // Do not retry the record. This newline is a separate append, so a
+        // concurrent writer's line can still land before it and be lost.
+        let _ = file.write(b"\n");
+        eyre::bail!("short write to an event log");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_append_salvages_framing_without_retrying_the_record() {
+        #[derive(Default)]
+        struct Writer {
+            bytes: Vec<u8>,
+            calls: usize,
+            short: Option<usize>,
+            fail_newline: bool,
+        }
+        impl Write for Writer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                if bytes == b"\n" && self.fail_newline {
+                    return Err(std::io::Error::other("newline failed"));
+                }
+                let count = self.short.take().unwrap_or(bytes.len());
+                self.bytes.extend_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = Writer {
+            short: Some(3),
+            ..Default::default()
+        };
+        assert!(write_line(&mut writer, b"{\"event\":1}\n").is_err());
+        assert_eq!(writer.bytes, b"{\"e\n");
+        assert_eq!(writer.calls, 2);
+        write_line(&mut writer, b"{\"event\":2}\n").unwrap();
+        assert_eq!(writer.calls, 3);
+        let last = writer.bytes.split(|b| *b == b'\n').nth(1).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(last).unwrap()["event"],
+            2
+        );
+        let mut failed = Writer {
+            short: Some(3),
+            fail_newline: true,
+            ..Default::default()
+        };
+        assert!(write_line(&mut failed, b"{\"event\":1}\n").is_err());
+        assert_eq!(failed.calls, 2);
+        let mut normal = Writer::default();
+        write_line(&mut normal, b"{}\n").unwrap();
+        assert_eq!(normal.calls, 1);
+    }
+}

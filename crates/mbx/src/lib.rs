@@ -94,6 +94,7 @@ mod pressure;
 mod proc_macro_identity;
 mod remove_by;
 mod retired;
+mod rotating_log;
 mod rustc;
 mod rustdoc;
 mod scheduler;
