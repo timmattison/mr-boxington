@@ -198,9 +198,10 @@ Peak RSS has the same child-process measurement limitations as the memory ledger
 Lines are smaller than 1 KiB; exceptionally long names, keys, or pressure domains
 are shortened with a hash suffix to preserve distinct identities.
 
-Before appending to a file over 8 MiB, a writer tries `observations.lock` without
-waiting, then rotates to `observations.jsonl.1`, replacing the previous generation.
-The usual retention bound is two approximately 8 MiB files. A busy rotation lock
+Before a line that would take the file to 8 MiB, a writer tries `observations.lock`
+without waiting, then rotates to `observations.jsonl.1`, replacing the previous
+generation.
+The usual retention bound is two files of less than 8 MiB each. A busy rotation lock
 can temporarily allow growth; concurrent appends and rotation can lose a few lines.
 Observation failures are debug-logged and do not prevent the workload from running.
 

@@ -3,7 +3,7 @@ use eyre::Result;
 use std::io::Write;
 use std::path::Path;
 
-/// The size past which each log of mbx starts a new generation.
+/// The size that a generation of each log of mbx stays below.
 pub(crate) const MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 /// One log, named relative to the directory that holds it.
@@ -14,19 +14,22 @@ pub(crate) struct RotatingLog {
     /// Taken without waiting before a rotation. `None` for a log whose writers
     /// already hold a lock of their own.
     pub(crate) lock: Option<&'static str>,
+    /// A generation stays below this size, thus the two together stay below
+    /// two times this size. Only a rotation that finds `lock` held lets a file
+    /// grow past it.
     pub(crate) max_bytes: u64,
 }
 
 impl RotatingLog {
     /// Append `line`, which ends with its newline, in a single O_APPEND write,
-    /// and rotate first when the file is full.
+    /// and rotate first when the file has no room for it.
     ///
     /// Best effort: the caller decides what a line that was not written costs.
     pub(crate) fn append(&self, dir: &Path, line: &[u8]) -> Result<()> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join(self.file);
-        if self.is_full(&path) {
-            self.rotate(dir, &path)?;
+        if self.is_full(&path, line) {
+            self.rotate(dir, &path, line)?;
         }
         let mut file = std::fs::OpenOptions::new()
             .create(true)
@@ -35,11 +38,15 @@ impl RotatingLog {
         write_line(&mut file, line)
     }
 
-    fn is_full(&self, path: &Path) -> bool {
-        std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > self.max_bytes)
+    /// Whether `line` takes the file at `path` to the limit. An empty file never
+    /// is full, because a rotation makes no more room for a longer line.
+    fn is_full(&self, path: &Path, line: &[u8]) -> bool {
+        std::fs::metadata(path).is_ok_and(|metadata| {
+            metadata.len() > 0 && metadata.len().saturating_add(line.len() as u64) >= self.max_bytes
+        })
     }
 
-    fn rotate(&self, dir: &Path, path: &Path) -> Result<()> {
+    fn rotate(&self, dir: &Path, path: &Path, line: &[u8]) -> Result<()> {
         let mut lock = self
             .lock
             .map(|name| fslock::LockFile::open(&dir.join(name)))
@@ -49,7 +56,7 @@ impl RotatingLog {
             None => true,
         };
         // Another writer may have rotated the file before this one had the lock.
-        if held && self.is_full(path) {
+        if held && self.is_full(path, line) {
             // Replaces the previous generation. A writer that already opened
             // the old inode can lose its line if another rotation overtakes it.
             std::fs::rename(path, dir.join(self.previous))?;
