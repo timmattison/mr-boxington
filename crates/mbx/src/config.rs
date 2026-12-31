@@ -1501,6 +1501,9 @@ pub(crate) struct RetentionSettings {
     /// other object, because no build looks them up. See
     /// [`looks_up_executables`].
     pub evict_executables_first: bool,
+    /// `cache_executables` as it is set. The history of the collections names
+    /// it, and `evict_executables_first` is what a collection does about it.
+    pub cache_executables: bool,
 }
 
 impl RetentionSettings {
@@ -1741,6 +1744,7 @@ impl Default for RetentionSettings {
             // Off for the same reason: so does how much its disk has filled.
             max_growth_bytes: None,
             evict_executables_first: !looks_up_executables(true, DEFAULT_CACHE_EXECUTABLES),
+            cache_executables: DEFAULT_CACHE_EXECUTABLES,
         }
     }
 }
@@ -2020,6 +2024,7 @@ impl Config {
                 }
             },
             evict_executables_first: !looks_up_executables(raw.cache_links, raw.cache_executables),
+            cache_executables: raw.cache_executables,
         };
         let mode = raw.remote.mode.parse().wrap_err(Invalid("remote.mode"))?;
         let s3_conditional_writes = raw

@@ -95,14 +95,17 @@ pub(super) struct GcArgs {
     pub(super) automatic: bool,
 }
 
+/// The collection of `mbx gc`. `max_size` and `rustc_version` are the flags of
+/// those names, and without the first the store keeps to `gc.max_size`.
 pub(super) fn run(
     config: &Config,
-    max_bytes: u64,
+    max_size: Option<u64>,
     dry_run: bool,
     json: bool,
     rustc_version: Option<&str>,
     retention: &RetentionSettings,
 ) -> Result<()> {
+    let max_bytes = max_size.unwrap_or(config.gc.max_bytes);
     let selection = store::CompilerSelection {
         max_age: retention.rustc_max_age,
         release: rustc_version.map(str::to_owned),

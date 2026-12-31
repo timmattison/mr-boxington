@@ -24,6 +24,7 @@ fn combined_budget_respects_component_caps_and_occupied_reserves() {
         min_free: None,
         max_growth_bytes: None,
         evict_executables_first: false,
+        cache_executables: true,
     };
 
     assert_eq!(target_budget(&retention, 70, 10), Some(20));
@@ -229,6 +230,7 @@ fn always_short() -> RetentionSettings {
         max_growth_bytes: None,
         target_precedence: Default::default(),
         evict_executables_first: false,
+        cache_executables: true,
     }
 }
 
@@ -790,10 +792,10 @@ fn an_explicit_collection_records_free_space_and_a_dry_run_does_not() {
     let store = config.store_dir();
     let retention = RetentionSettings::default();
 
-    gc::run(&config, u64::MAX, true, false, None, &retention).unwrap();
+    gc::run(&config, Some(u64::MAX), true, false, None, &retention).unwrap();
     assert_eq!(FreeSpace::recorded(&store, &config.target.root), None);
 
-    gc::run(&config, u64::MAX, false, false, None, &retention).unwrap();
+    gc::run(&config, Some(u64::MAX), false, false, None, &retention).unwrap();
     assert!(
         FreeSpace::recorded(&store, &config.target.root).is_some_and(|free| free.cache.is_some()),
         "`mbx gc` frees space too, and later growth is measured from there"
@@ -813,7 +815,7 @@ fn a_record_that_cannot_be_replaced_is_removed() {
     let config = super::cargo_tests::managed_target_config(directory.path());
     let store = config.store_dir();
     let retention = RetentionSettings::default();
-    gc::run(&config, u64::MAX, false, false, None, &retention).unwrap();
+    gc::run(&config, Some(u64::MAX), false, false, None, &retention).unwrap();
     let record = store.join(SWEEP_FREE_SPACE);
     std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o444)).unwrap();
     if std::fs::OpenOptions::new()
@@ -825,7 +827,7 @@ fn a_record_that_cannot_be_replaced_is_removed() {
         return;
     }
 
-    gc::run(&config, u64::MAX, false, false, None, &retention).unwrap();
+    gc::run(&config, Some(u64::MAX), false, false, None, &retention).unwrap();
 
     assert_eq!(
         FreeSpace::recorded(&store, &config.target.root),
@@ -849,7 +851,7 @@ fn an_explicit_collection_that_fails_to_report_still_records_free_space() {
         let _ = std::fs::remove_file(store.join(SWEEP_FREE_SPACE));
         let result = gc::run(
             &config,
-            u64::MAX,
+            Some(u64::MAX),
             false,
             json,
             None,
@@ -949,15 +951,7 @@ fn a_short_disk_reaches_the_store_after_private_collections() {
         contents.len() as u64
     );
 
-    gc::run(
-        &config,
-        config.gc.max_bytes,
-        false,
-        false,
-        None,
-        &always_short(),
-    )
-    .unwrap();
+    gc::run(&config, None, false, false, None, &always_short()).unwrap();
 
     assert_eq!(
         crate::store::stats(&store).unwrap().total_bytes(),
@@ -1229,7 +1223,7 @@ fn a_combined_budget_shares_unoccupied_store_capacity() {
             if automatic {
                 sweep_store(&config, &retention);
             } else {
-                gc::run(&config, config.gc.max_bytes, false, false, None, &retention).unwrap();
+                gc::run(&config, None, false, false, None, &retention).unwrap();
             }
         };
         collect();
@@ -1245,7 +1239,7 @@ fn a_combined_budget_shares_unoccupied_store_capacity() {
         std::fs::write(objects.join("object"), [0_u8; 64]).unwrap();
         assert_eq!(occupied_store_budget(&config, &retention, 160), 64);
         assert_eq!(occupied_store_budget(&config, &retention, 32), 32);
-        gc::run(&config, config.gc.max_bytes, true, false, None, &retention).unwrap();
+        gc::run(&config, None, true, false, None, &retention).unwrap();
         assert!(
             views.iter().all(|view| has_outputs(view)),
             "dry runs preserve targets"
@@ -1320,14 +1314,14 @@ fn unavailable_component_sizes_do_not_leave_room_in_a_combined_budget() {
                     );
                 } else {
                     // Even a failed preview must leave shared objects alone.
-                    let _ = gc::run(&config, 160, true, false, None, &retention);
+                    let _ = gc::run(&config, Some(160), true, false, None, &retention);
                     assert_eq!(
                         crate::store::stats(&config.store_dir())
                             .unwrap()
                             .total_bytes(),
                         64
                     );
-                    let result = gc::run(&config, 160, false, false, None, &retention);
+                    let result = gc::run(&config, Some(160), false, false, None, &retention);
                     assert_eq!(result.is_err(), component == "targets");
                 }
                 assert_eq!(
@@ -1420,7 +1414,7 @@ fn generated_trees_get_a_bounded_first_share_despite_busy_incremental_state() {
             if automatic {
                 prune_targets(&config, retention, config.gc.max_bytes);
             } else {
-                gc::run(&config, config.gc.max_bytes, false, false, None, retention).unwrap();
+                gc::run(&config, None, false, false, None, retention).unwrap();
             }
         };
         collect(&retention);
@@ -1481,7 +1475,7 @@ fn a_short_disk_is_not_blamed_for_state_the_size_budget_would_remove() {
             if automatic {
                 prune_targets(&config, &retention, config.gc.max_bytes);
             } else {
-                gc::run(&config, config.gc.max_bytes, false, false, None, &retention).unwrap();
+                gc::run(&config, None, false, false, None, &retention).unwrap();
             }
             assert!(!unit.exists());
             assert_eq!(crate::incremental::empty_reason(&unit), reason);
@@ -2057,9 +2051,9 @@ fn configured_session_count_reaches_gc_and_dry_run() {
         min_free: None,
         ..RetentionSettings::default()
     };
-    gc::run(&config, u64::MAX, true, false, None, &retention).unwrap();
+    gc::run(&config, Some(u64::MAX), true, false, None, &retention).unwrap();
     assert!(sessions.join("100-1-aaaa.jsonl").exists());
-    gc::run(&config, u64::MAX, false, false, None, &retention).unwrap();
+    gc::run(&config, Some(u64::MAX), false, false, None, &retention).unwrap();
     assert!(!sessions.join("100-1-aaaa.jsonl").exists());
     assert!(sessions.join("200-1-bbbb.jsonl").exists());
 }
@@ -2103,10 +2097,10 @@ fn gc_keeps_build_server_inputs_to_their_budget_and_a_dry_run_only_says_so() {
         build_server_removal_lines(Some(&projected), true),
         ["would remove 2 build-server inputs (200 B logical); 1 inputs (100 B logical) remain"]
     );
-    gc::run(&config, u64::MAX, true, false, None, &retention).unwrap();
+    gc::run(&config, Some(u64::MAX), true, false, None, &retention).unwrap();
     assert!(oldest.exists() && older.exists() && newest.exists());
 
-    gc::run(&config, u64::MAX, false, false, None, &retention).unwrap();
+    gc::run(&config, Some(u64::MAX), false, false, None, &retention).unwrap();
     assert!(
         !oldest.exists() && !older.exists(),
         "least recently used first"
@@ -2155,7 +2149,7 @@ fn a_machine_that_never_served_reports_no_build_server_inputs() {
     assert!(build_server_removal_lines(None, false).is_empty());
     gc::run(
         &config,
-        u64::MAX,
+        Some(u64::MAX),
         false,
         false,
         None,
