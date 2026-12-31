@@ -39,8 +39,8 @@ type Worker = JoinHandle<(Option<StoreStats>, Instant)>;
 
 /// How long the store rests after a walk that took `walk`.
 ///
-/// A store that is slow to walk is slow because of its disk, which the builds
-/// need too. Ten times the walk keeps the dashboard at about a tenth of it.
+/// Builds need the disk that a long walk keeps busy. With a rest of ten times
+/// the walk, the dashboard reads the store less than a tenth of the time.
 fn rest_after(walk: Duration) -> Duration {
     walk.saturating_mul(10).max(super::STORE_REFRESH)
 }
