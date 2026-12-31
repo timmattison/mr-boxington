@@ -67,6 +67,18 @@ the figures and prints them without opening the TUI. Use `↑`/`↓` or
 inventory, lifetime savings, and workspace sharing each get a panel. Smaller
 terminals, and reports that need more room, use a single scrollable report.
 
+To find the totals of the store, the TUI reads the size of every file in it.
+That can take many seconds for a large store, so it happens in the background:
+the TUI opens at once and keeps answering keys. Until the first totals are
+ready, the header and the Store screen show `Reading the store…`. After that
+they show the last totals while the next read runs, or
+`Store usage unavailable` if the last read failed. After each read the TUI waits
+ten times as long as that read took, and at least two seconds: a read of 0.1
+seconds repeats about every two seconds, and a read of 10 seconds about every
+110 seconds. Pausing starts no new read, but one that is already running still
+finishes. The savings and eviction figures do not wait for it; the TUI
+re-reads them every two seconds.
+
 [![Store dashboard showing lifetime savings, automatic pruning, and estimated workspace sharing](/screenshots/tui-store.png)](/screenshots/tui-store.png)
 
 *Store, with example build data. Sharing and compiler savings are estimates.*
