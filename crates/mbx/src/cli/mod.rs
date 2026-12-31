@@ -509,3 +509,5 @@ mod reserve_tests;
 mod settings_tests;
 #[cfg(test)]
 mod setup_tests;
+#[cfg(test)]
+mod sweep_history_tests;
