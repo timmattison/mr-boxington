@@ -125,7 +125,7 @@ jobs:
   # which has fewer functions than the one the jobs above use. A debug build is
   # enough to notice a missing one before a release does.
   linux-old-glibc:
-    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
+    runs-on: ${{ github.repository_owner == 'jdx' && 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
