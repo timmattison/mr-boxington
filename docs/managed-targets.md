@@ -841,15 +841,16 @@ first:
 
 ```sh
 cd "$(mbx cache dir)/gc/v1"
-cat sweep-history.jsonl.1 sweep-history.jsonl 2>/dev/null | jq -R '
+grep -ah . sweep-history.jsonl.1 sweep-history.jsonl 2>/dev/null | jq -R '
   fromjson?
   | select(.classes.action_store.removed_bytes | . == null or . > 10 * 1024 * 1024 * 1024)
   | {started, trigger, flags, store_budget, short_disks,
      removed_bytes: .classes.action_store.removed_bytes}'
 ```
 
-`fromjson?` skips a line that a full disk cut short. In this result, the managed
-targets left the action store only 40 GiB of a `gc.max_total_size` of 100 GiB:
+`fromjson?` skips a line that a full disk cut short, and `grep` keeps that line
+apart from the first line of the next file. In this result, the managed targets
+left the action store only 40 GiB of a `gc.max_total_size` of 100 GiB:
 
 ```json
 {
