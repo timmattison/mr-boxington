@@ -236,9 +236,12 @@ pub(super) fn pressure(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn capacity(frame: &mut Frame, area: Rect, app: &App) {
-    let Some(stats) = &app.store_stats else {
-        frame.render_widget(Paragraph::new("Store usage unavailable"), area);
-        return;
+    let stats = match app.store_usage.totals() {
+        Ok(stats) => stats,
+        Err(text) => {
+            frame.render_widget(Paragraph::new(text), area);
+            return;
+        }
     };
     let used = stats.total_bytes();
     let Some(budget) = app.store_budget else {
@@ -712,8 +715,8 @@ fn sessions(frame: &mut Frame, area: Rect, app: &App) {
 
 fn store_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    match &app.store_stats {
-        Some(stats) => {
+    match app.store_usage.totals() {
+        Ok(stats) => {
             lines.push(Line::from(format!(
                 "objects:        {} ({})",
                 stats.objects,
@@ -733,7 +736,7 @@ fn store_lines(app: &App, width: u16) -> Vec<Line<'static>> {
                 ByteSize::b(stats.total_bytes()).display().iec()
             )));
         }
-        None => lines.push(Line::from("the store could not be read")),
+        Err(text) => lines.push(Line::from(text)),
     }
     lines.push(Line::from(format!("store: {}", app.store_dir().display())));
     if let Some(budget) = app.store_budget {

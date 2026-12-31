@@ -1,3 +1,4 @@
+use super::super::store_walk::tests::{HeldWalks, stats};
 use super::*;
 use crate::events::{ActionDetail, EventWriter};
 
@@ -311,6 +312,7 @@ fn resuming_does_not_count_paused_evictions_as_recent() {
 fn pending_sharing_does_not_block_navigation_and_applies_when_ready() {
     let store = tempfile::tempdir().unwrap();
     let mut app = App::new(store.path(), 50);
+    app.wait_for_store();
     let (sender, receiver) = std::sync::mpsc::channel();
     app.sharing_worker = Some(receiver);
     app.select_tab(Tab::Store);
@@ -342,6 +344,7 @@ fn pending_sharing_does_not_block_navigation_and_applies_when_ready() {
 fn failed_sharing_worker_does_not_restart_every_tick() {
     let store = tempfile::tempdir().unwrap();
     let mut app = App::new(store.path(), 50);
+    app.wait_for_store();
     let (sender, receiver) = std::sync::mpsc::channel();
     app.sharing_worker = Some(receiver);
     app.select_tab(Tab::Store);
@@ -351,4 +354,138 @@ fn failed_sharing_worker_does_not_restart_every_tick() {
     assert!(app.last_sharing_refresh.is_some());
     app.tick(50);
     assert!(!app.sharing_loading());
+}
+
+#[test]
+fn a_store_walk_blocks_no_key_and_shows_its_totals_when_it_ends() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let store = tempfile::tempdir().unwrap();
+    let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let (walks, walk) = HeldWalks::new();
+
+    let mut app = App::with_store_walk(store.path(), 50, walk);
+    app.tick(50);
+    assert!(!super::super::handle_key(&mut app, key(KeyCode::Tab), area));
+    assert_eq!(app.tab, Tab::Sessions);
+    app.tick(50);
+    assert!(super::super::handle_key(
+        &mut app,
+        key(KeyCode::Char('q')),
+        area
+    ));
+    assert!(app.store_usage.totals().is_err(), "the walk is still open");
+
+    walks.release(Some(stats(7)));
+    app.wait_for_store();
+    app.tick(50);
+    assert_eq!(app.store_usage.totals().unwrap().objects, 7);
+}
+
+#[test]
+fn a_store_walk_holds_back_neither_the_savings_nor_the_eviction_warning() {
+    let store = tempfile::tempdir().unwrap();
+    let (_walks, walk) = HeldWalks::new();
+    let mut app = App::with_store_walk(store.path(), 50, walk);
+    let evict = |bytes| {
+        let delta = crate::savings::Delta {
+            freed_store_bytes: bytes,
+            ..Default::default()
+        };
+        crate::savings::record(store.path(), &delta).unwrap();
+    };
+    evict(100);
+    app.refresh_store();
+    evict(30);
+    app.refresh_store();
+
+    assert_eq!(app.savings.freed_store_bytes, 130);
+    assert_eq!(app.health.evicted, 30);
+    assert!(app.store_usage.totals().is_err(), "the walk is still open");
+}
+
+/// Refresh, and count the walks that this started. Each can end at once.
+fn walks_of_a_refresh(app: &mut App, walks: &HeldWalks) -> usize {
+    app.refresh_store();
+    walks.release(Some(stats(1)));
+    app.wait_for_store();
+    app.tick(50);
+    walks.started()
+}
+
+#[test]
+fn a_refresh_starts_no_second_store_walk_and_none_in_a_pause() {
+    let store = tempfile::tempdir().unwrap();
+    let (walks, walk) = HeldWalks::new();
+    let mut app = App::with_store_walk(store.path(), 50, walk);
+    walks.wait_for_start();
+    app.refresh_store();
+    // One result for the first walk, and one for a second walk if it exists.
+    walks.release(Some(stats(1)));
+    walks.release(Some(stats(1)));
+    app.wait_for_store();
+    app.tick(50);
+    assert_eq!(walks.started(), 0, "the first walk was open at the refresh");
+
+    walks.advance(Duration::from_secs(60));
+    app.toggle_pause();
+    assert_eq!(walks_of_a_refresh(&mut app, &walks), 0);
+    app.toggle_pause();
+    assert_eq!(walks_of_a_refresh(&mut app, &walks), 1);
+}
+
+#[test]
+fn a_store_walk_that_ends_in_a_pause_shows_its_totals() {
+    let store = tempfile::tempdir().unwrap();
+    let (walks, walk) = HeldWalks::new();
+    let mut app = App::with_store_walk(store.path(), 50, walk);
+    app.toggle_pause();
+    walks.release(Some(stats(7)));
+    app.wait_for_store();
+    app.tick(50);
+    assert_eq!(app.store_usage.totals().unwrap().objects, 7);
+}
+
+#[test]
+fn the_next_store_walk_waits_ten_times_the_duration_of_the_last_one() {
+    let store = tempfile::tempdir().unwrap();
+    let (walks, walk) = HeldWalks::new();
+    let mut app = App::with_store_walk(store.path(), 50, walk);
+    walks.advance(Duration::from_secs(10));
+    walks.release(Some(stats(7)));
+    app.wait_for_store();
+    app.tick(50);
+    assert_eq!(walks.started(), 1);
+
+    walks.advance(Duration::from_secs(99));
+    assert_eq!(walks_of_a_refresh(&mut app, &walks), 0);
+    walks.advance(Duration::from_secs(1));
+    assert_eq!(walks_of_a_refresh(&mut app, &walks), 1);
+}
+
+#[test]
+fn a_failed_store_walk_and_a_lost_worker_delay_the_next_walk_too() {
+    for end in [
+        |walks: &HeldWalks| walks.release(None),
+        HeldWalks::lose_worker,
+    ] {
+        let store = tempfile::tempdir().unwrap();
+        let (walks, walk) = HeldWalks::new();
+        let mut app = App::with_store_walk(store.path(), 50, walk);
+        walks.wait_for_start();
+        walks.advance(Duration::from_secs(10));
+        end(&walks);
+        app.wait_for_store();
+        app.tick(50);
+        assert_eq!(
+            app.store_usage.totals().unwrap_err(),
+            "Store usage unavailable"
+        );
+
+        walks.advance(Duration::from_secs(99));
+        assert_eq!(walks_of_a_refresh(&mut app, &walks), 0);
+        walks.advance(Duration::from_secs(1));
+        assert_eq!(walks_of_a_refresh(&mut app, &walks), 1);
+        assert_eq!(app.store_usage.totals().unwrap().objects, 1);
+    }
 }
