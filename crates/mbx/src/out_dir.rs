@@ -1067,18 +1067,23 @@ fn collect_with(
         }
         if name.starts_with(STAGING_PREFIX) {
             let abandoned = age_of(&path, now).is_some_and(|age| age > STAGING_MAX_AGE);
-            if abandoned && !dry_run {
-                let _ = remove_tree(&path);
-            }
+            // A measurement (no limits) counts what is on the disk.
+            let measuring = dry_run && max_bytes.is_none() && max_age.is_none();
+            let bytes = tree_bytes(&path);
             // What is still on the disk counts toward the budget, so a
             // discarded tree whose deletion failed is not forgotten.
-            // A dry run projecting a sweep leaves out an abandoned one, which
-            // the sweep deletes; a measurement (no limits) counts what is
-            // on the disk.
-            let projecting = dry_run && (max_bytes.is_some() || max_age.is_some());
-            if !(abandoned && projecting) && path.exists() {
-                staging_bytes = staging_bytes.saturating_add(tree_bytes(&path));
-            }
+            let left = if !abandoned || measuring {
+                bytes
+            } else if dry_run || remove_tree(&path).is_ok() {
+                outcome.removed_directories += 1;
+                0
+            } else {
+                tree_bytes(&path)
+            };
+            outcome.removed_bytes = outcome
+                .removed_bytes
+                .saturating_add(bytes.saturating_sub(left));
+            staging_bytes = staging_bytes.saturating_add(left);
             continue;
         }
         if let Some(digest) = name.strip_suffix(".leases") {
