@@ -736,7 +736,7 @@ fn store_lines(app: &App, width: u16) -> Vec<Line<'static>> {
                 ByteSize::b(stats.total_bytes()).display().iec()
             )));
         }
-        Err(_) => lines.push(Line::from("the store could not be read")),
+        Err(text) => lines.push(Line::from(text)),
     }
     lines.push(Line::from(format!("store: {}", app.store_dir().display())));
     if let Some(budget) = app.store_budget {

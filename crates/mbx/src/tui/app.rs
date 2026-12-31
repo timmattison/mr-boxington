@@ -220,7 +220,7 @@ impl App {
             store_scroll: 0,
             cheeky: true,
             paused: false,
-            store_usage: StoreUsage::Unavailable,
+            store_usage: StoreUsage::Reading,
             store_walk,
             savings: crate::savings::Tally::default(),
             sharing: None,
@@ -302,8 +302,10 @@ impl App {
         self.refresh_sharing();
     }
 
+    /// Whether the sharing estimate is on its way. It starts from the store
+    /// totals, so it waits for the first walk.
     pub(crate) fn sharing_loading(&self) -> bool {
-        self.sharing_worker.is_some()
+        self.sharing_worker.is_some() || matches!(self.store_usage, StoreUsage::Reading)
     }
 
     fn refresh_sharing(&mut self) {

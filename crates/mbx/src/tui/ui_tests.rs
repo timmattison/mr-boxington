@@ -390,9 +390,11 @@ fn the_first_store_walk_shows_that_it_reads_the_store() {
         // One time in the header, and one time on the Store screen.
         assert_eq!(screen.matches("Reading the store…").count(), 2, "{screen}");
         assert!(!screen.contains("unavailable"), "{screen}");
-        // The estimate starts from the totals, so it is on its way too.
-        assert!(screen.contains("Calculating workspace sharing…"));
     }
+    // The sharing estimate starts from the totals, so it is on its way too. The
+    // narrow report needs a scroll to show it.
+    let [_, wide] = store_screens(&mut app);
+    assert!(wide.contains("Calculating workspace sharing…"), "{wide}");
 }
 
 #[test]

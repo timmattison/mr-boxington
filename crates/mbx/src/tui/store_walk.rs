@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 /// What the dashboard knows about the totals of the store.
 #[derive(Debug)]
 pub(crate) enum StoreUsage {
+    /// No walk ended yet.
+    Reading,
     /// The last walk failed.
     Unavailable,
     /// What the last walk found.
@@ -19,6 +21,7 @@ impl StoreUsage {
     /// The totals, or the text that a screen shows in their place.
     pub(crate) fn totals(&self) -> Result<&StoreStats, &'static str> {
         match self {
+            Self::Reading => Err("Reading the store…"),
             Self::Unavailable => Err("Store usage unavailable"),
             Self::Known(stats) => Ok(stats),
         }

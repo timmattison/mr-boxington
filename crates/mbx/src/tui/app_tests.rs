@@ -312,6 +312,7 @@ fn resuming_does_not_count_paused_evictions_as_recent() {
 fn pending_sharing_does_not_block_navigation_and_applies_when_ready() {
     let store = tempfile::tempdir().unwrap();
     let mut app = App::new(store.path(), 50);
+    app.wait_for_store();
     let (sender, receiver) = std::sync::mpsc::channel();
     app.sharing_worker = Some(receiver);
     app.select_tab(Tab::Store);
@@ -343,6 +344,7 @@ fn pending_sharing_does_not_block_navigation_and_applies_when_ready() {
 fn failed_sharing_worker_does_not_restart_every_tick() {
     let store = tempfile::tempdir().unwrap();
     let mut app = App::new(store.path(), 50);
+    app.wait_for_store();
     let (sender, receiver) = std::sync::mpsc::channel();
     app.sharing_worker = Some(receiver);
     app.select_tab(Tab::Store);
