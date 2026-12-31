@@ -558,6 +558,11 @@ global_config_file() {
 
 @test "the first build explains what mbx set up, once" {
   export CI=false GITHUB_ACTIONS=false
+  # The explanation is about the automatic collection, so that has to be on. The
+  # stamp says that one ran just now, so that no build here starts another.
+  export MBX_GC_AUTO=1
+  mkdir -p "$MBX_CACHE_DIR/actions/gc/v1"
+  touch "$MBX_CACHE_DIR/actions/gc/v1/last-sweep"
   local project="$BATS_TEST_TMPDIR/first-run"
   mkdir -p "$project/src"
   cat >"$project/Cargo.toml" <<'EOF'
