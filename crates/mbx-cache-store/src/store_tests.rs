@@ -2251,6 +2251,10 @@ fn a_free_space_sweep_reports_nothing_kept_when_it_evicts_nothing() {
                 remaining_bytes: stats(store).unwrap().total_bytes(),
                 ..GcOutcome::default()
             },
+            detail: CollectionDetail {
+                bytes_before: stats(store).unwrap().total_bytes(),
+                ..CollectionDetail::default()
+            },
             ..FreeSpaceOutcome::default()
         }
     );
@@ -5259,6 +5263,46 @@ fn evicts_chosen_objects_of_the_latest_build_before_an_older_library() {
     assert_eq!(collected.removed_objects, 2);
     assert_eq!(collected.removed_action_results, 2);
     assert_eq!(preview, collected, "a preview reports the same objects");
+}
+
+#[test]
+fn a_collection_tells_what_it_found_and_which_objects_it_evicted_first() {
+    for free_space in [false, true] {
+        for chooses in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = directory.path();
+            let program = store_object(store, &[1; 4096]);
+            store_unit(store, "rustc", PROGRAM, &[&program]);
+            let first = if chooses {
+                stats(store).unwrap()
+            } else {
+                StoreStats::default()
+            };
+            let library = store_object(store, &[2; 5000]);
+            store_unit(store, "rustc", LIBRARY, &[&library]);
+            let expected = CollectionDetail {
+                bytes_before: total_bytes(store),
+                evicted_first_objects: first.objects,
+                evicted_first_bytes: first.object_bytes,
+            };
+            let mut collector = Collector::new(store);
+            if chooses {
+                collector = collector.evicting_first(&is_executable);
+            }
+
+            let detail = if free_space {
+                collector.collect_for_free_space(0).unwrap().detail
+            } else {
+                collector.collect_in_detail(0).unwrap().1
+            };
+
+            assert_eq!(total_bytes(store), 0);
+            assert_eq!(
+                detail, expected,
+                "free_space={free_space} chooses={chooses}"
+            );
+        }
+    }
 }
 
 #[test]

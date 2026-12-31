@@ -126,6 +126,19 @@ pub struct GcOutcome {
     pub remaining_bytes: u64,
 }
 
+/// What a collection measured beside its [`GcOutcome`], for a record of it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CollectionDetail {
+    /// Bytes of the objects and action results that the collection found,
+    /// where [`GcOutcome::remaining_bytes`] is what it left of them.
+    pub bytes_before: u64,
+    /// The objects among [`GcOutcome::removed_objects`] that
+    /// [`Collector::evicting_first`] put before all others.
+    pub evicted_first_objects: u64,
+    pub evicted_first_bytes: u64,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct ProjectUsage {
     pub workspace_root: PathBuf,
@@ -2309,12 +2322,20 @@ impl<'a> Collector<'a> {
 
     /// Evict objects until the store fits within `max_bytes`, as [`gc`] does.
     pub fn collect(&self, max_bytes: u64) -> Result<GcOutcome> {
+        self.collect_in_detail(max_bytes)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// [`Self::collect`], with what it measured beside its outcome.
+    pub fn collect_in_detail(&self, max_bytes: u64) -> Result<(GcOutcome, CollectionDetail)> {
         self.within_budget(max_bytes, false, HashSet::new())
+            .map(|swept| (swept.collected, swept.detail))
     }
 
     /// Describe what [`Self::collect`] would remove without changing the store.
     pub fn preview(&self, max_bytes: u64) -> Result<GcOutcome> {
         self.within_budget(max_bytes, true, HashSet::new())
+            .map(|swept| swept.collected)
     }
 
     /// Describe what [`gc_compilers`] followed by [`Self::collect`] would
@@ -2326,7 +2347,7 @@ impl<'a> Collector<'a> {
         selection: &CompilerSelection,
     ) -> Result<GcOutcome> {
         let (mut stale, planned) = stale_compilers_pass(self.store, selection, true)?;
-        let budget = self.within_budget(max_bytes, true, planned)?;
+        let budget = self.within_budget(max_bytes, true, planned)?.collected;
         stale.removed_objects += budget.removed_objects;
         stale.removed_action_results += budget.removed_action_results;
         stale.removed_checkout_records += budget.removed_checkout_records;
@@ -2357,7 +2378,7 @@ impl<'a> Collector<'a> {
         max_bytes: u64,
         dry_run: bool,
         already_removed: HashSet<PathBuf>,
-    ) -> Result<GcOutcome> {
+    ) -> Result<FreeSpaceOutcome> {
         collect(
             self,
             max_bytes,
@@ -2365,7 +2386,6 @@ impl<'a> Collector<'a> {
             already_removed,
             PendingExports::EvictLast,
         )
-        .map(|outcome| outcome.collected)
     }
 }
 
@@ -2544,6 +2564,7 @@ fn reopen_export_runs_read_only(
 #[non_exhaustive]
 pub struct FreeSpaceOutcome {
     pub collected: GcOutcome,
+    pub detail: CollectionDetail,
     /// Objects left in place for an export that has not happened yet. Zero
     /// when the store was within `max_bytes` to begin with, since nothing was
     /// weighed.
@@ -2928,6 +2949,7 @@ fn collect(
     outcome.remaining_bytes = live_bytes;
     Ok(FreeSpaceOutcome {
         collected: outcome,
+        detail: CollectionDetail::default(),
         kept_export_objects,
         kept_export_bytes,
         export_run_active: export_run_active && kept_export_objects > 0,
