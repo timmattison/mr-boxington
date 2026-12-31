@@ -126,15 +126,16 @@ pub(super) fn run(
     // Outside every combined budget: what a build server keeps for other
     // machines is held to its own. First, so the limits below see the disk
     // it gave back.
-    let build_server = collect_build_server_first(config, retention, dry_run);
+    let build_server =
+        collect_build_server_first(config, retention, dry_run, &mut history.short_disks);
     history.classes.build_server =
         sweep_history::Class::build_server(config, build_server.as_ref());
-    let mut low_disk = None;
+    let mut low_disk = ShortDisks::default();
     let store_reserve = occupied_store_budget(config, retention, max_bytes);
     let (incremental_limit, incremental_budget) =
         incremental_limit(config, retention, store_reserve, &mut low_disk);
     let incremental_disk =
-        incremental_disk(config, retention, low_disk.is_some(), incremental_budget);
+        incremental_disk(config, retention, !low_disk.is_empty(), incremental_budget);
     // The collector below remains the authority for store errors. Estimating
     // a combined budget must not prevent independent target collection when
     // the action store is damaged.
@@ -195,11 +196,12 @@ pub(super) fn run(
         reserved_bytes,
         &mut low_disk,
     );
+    history.short_disks.note_all(&low_disk);
     // Printed first, ahead of the removals it explains, but with them: after
     // everything is collected and the free space recorded, because printing
     // to a closed pipe ends the run.
     let mut low_disk_notice = Vec::new();
-    if let Some(disk) = &low_disk
+    if let Some(disk) = low_disk.first()
         && !json
     {
         low_disk_notice.push(disk.describe(dry_run));
@@ -1062,12 +1064,14 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
     }
     let mut sweep = Sweep::default();
     let mut history = sweep_history::Collection::start(config, sweep_history::Trigger::Automatic);
-    let build_server = collect_build_server_first(config, retention, false);
+    let build_server =
+        collect_build_server_first(config, retention, false, &mut history.short_disks);
     let pruned = prune_targets(config, retention, config.gc.max_bytes);
     history.classes = sweep_history::Classes {
         build_server: sweep_history::Class::build_server(config, build_server.as_ref()),
         ..pruned.classes
     };
+    history.short_disks.note_all(&pruned.short_disks);
     sweep.delta.freed_target_bytes = pruned.freed_bytes.saturating_add(
         build_server
             .as_ref()
@@ -1516,6 +1520,7 @@ pub(super) struct PruneReport {
     pub(super) removals: Vec<String>,
     /// The targets, incremental state, and generated trees, for the history.
     classes: sweep_history::Classes,
+    short_disks: ShortDisks,
 }
 
 /// Collect managed targets as the other half of a due automatic sweep.
@@ -1527,12 +1532,12 @@ pub(super) fn prune_targets(
     // A target directory whose checkout is gone is the largest thing
     // collection ever frees, and walking for it on every build would be the
     // slowest, so callers keep this inside the store sweep's throttle.
-    let mut low_disk = None;
+    let mut low_disk = ShortDisks::default();
     let store_reserve = occupied_store_budget(config, retention, store_reserve);
     let (incremental_limit, incremental_budget) =
         incremental_limit(config, retention, store_reserve, &mut low_disk);
     let incremental_disk =
-        incremental_disk(config, retention, low_disk.is_some(), incremental_budget);
+        incremental_disk(config, retention, !low_disk.is_empty(), incremental_budget);
     let mut accounting_complete = true;
     let generated = collect_generated_first(
         config,
@@ -1611,6 +1616,7 @@ pub(super) fn prune_targets(
                 freed_bytes: pruned.freed_bytes().saturating_add(incremental_bytes),
                 removals: target_removals(&pruned, false),
                 classes,
+                short_disks: low_disk,
             }
         }
         Err(error) => {
@@ -1620,12 +1626,13 @@ pub(super) fn prune_targets(
                 freed_bytes: incremental_bytes,
                 removals: Vec::new(),
                 classes,
+                short_disks: low_disk,
             }
         }
     };
     // Said only beside something it explains: a disk nothing here can relieve
     // would otherwise repeat the same line after every low-disk sweep.
-    if let Some(disk) = low_disk
+    if let Some(disk) = report.short_disks.first()
         && report.freed_bytes > 0
     {
         report.removals.insert(0, disk.describe(false));
@@ -1641,6 +1648,7 @@ pub(super) struct LowDiskCollection {
     pub(super) targets: Option<target::CollectionOutcome>,
     store: Option<store::GcOutcome>,
     freed_target_bytes: u64,
+    short_disks: ShortDisks,
     /// Whether `lines` already says what the store kept for pending exports,
     /// so a later round over the same store does not say it again.
     reported_kept_exports: bool,
@@ -1695,11 +1703,11 @@ fn collect_low_disk_tier(
     collection: &mut LowDiskCollection,
 ) {
     for _ in 0..LOW_DISK_ROUNDS_PER_TIER {
-        let Some(shortfall) =
-            low_disk_for_tier(config, retention, tier).map(|disk| disk.shortfall())
-        else {
+        let Some(disk) = low_disk_for_tier(config, retention, tier) else {
             return;
         };
+        let shortfall = disk.shortfall();
+        collection.short_disks.note(&disk);
         let progressed = match tier {
             LowDiskTier::BuildServer => {
                 collect_low_disk_build_server(config, shortfall, collection)
@@ -2058,6 +2066,7 @@ impl LowDiskCollection {
 
     /// Count this loop in the history, after the collections before it.
     fn add_to(&self, history: &mut sweep_history::Collection) {
+        history.short_disks.note_all(&self.short_disks);
         let classes = &mut history.classes;
         if let Some(outcome) = &self.build_server {
             classes.build_server.add(outcome);
@@ -2134,9 +2143,9 @@ impl NonStoreBytes {
 /// A disk found with less free space than `gc.min_free_size` asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LowDisk {
-    path: PathBuf,
-    available: u64,
-    min_free: u64,
+    pub(super) path: PathBuf,
+    pub(super) available: u64,
+    pub(super) min_free: u64,
 }
 
 impl LowDisk {
@@ -2156,6 +2165,41 @@ impl LowDisk {
             self.path.display(),
             ByteSize::b(self.min_free).display().iec(),
         )
+    }
+}
+
+/// Each disk that a collection found short, as it was when first found.
+#[derive(Debug, Default)]
+pub(super) struct ShortDisks(Vec<LowDisk>);
+
+impl ShortDisks {
+    /// Remember `disk`, unless it is one already here. The cache and the
+    /// managed targets can be two paths on one disk.
+    pub(super) fn note(&mut self, disk: &LowDisk) {
+        let known = self.0.iter().any(|known| {
+            known.path == disk.path || crate::util::same_disk(&known.path, &disk.path)
+        });
+        if !known {
+            self.0.push(disk.clone());
+        }
+    }
+
+    pub(super) fn note_all(&mut self, disks: &Self) {
+        for disk in &disks.0 {
+            self.note(disk);
+        }
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &LowDisk> {
+        self.0.iter()
+    }
+
+    fn first(&self) -> Option<&LowDisk> {
+        self.0.first()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 
@@ -2373,9 +2417,13 @@ fn collect_build_server_first(
     config: &Config,
     retention: &RetentionSettings,
     dry_run: bool,
+    short: &mut ShortDisks,
 ) -> Option<build_server::PruneOutcome> {
-    let collect =
-        || collect_build_server_with(config, dry_run, |_| build_server_limit(config, retention));
+    let mut collect = || {
+        collect_build_server_with(config, dry_run, |_| {
+            build_server_limit(config, retention, short)
+        })
+    };
     let mut total = collect()?;
     if dry_run {
         return Some(total);
@@ -2399,11 +2447,16 @@ fn collect_build_server_first(
 /// The budget build-server inputs are collected to, lowered while the cache
 /// disk is short of space. They go before every other tier: losing one costs
 /// a transfer, not a compilation.
-pub(super) fn build_server_limit(config: &Config, retention: &RetentionSettings) -> Option<u64> {
+pub(super) fn build_server_limit(
+    config: &Config,
+    retention: &RetentionSettings,
+    short: &mut ShortDisks,
+) -> Option<u64> {
     let budget = retention.build_server_max_bytes;
     let Some(disk) = low_disk(retention, &config.cache_dir) else {
         return budget;
     };
+    short.note(&disk);
     let state = build_server::state_dir(&config.cache_dir);
     if !state.is_dir() {
         return budget;
@@ -2426,7 +2479,7 @@ fn incremental_limit(
     config: &Config,
     retention: &RetentionSettings,
     store_reserve: u64,
-    low: &mut Option<LowDisk>,
+    low: &mut ShortDisks,
 ) -> (Option<u64>, Option<u64>) {
     let budget = incremental_budget(retention, store_reserve);
     let Some(disk) = low_disk(retention, &config.cache_dir) else {
@@ -2440,7 +2493,7 @@ fn incremental_limit(
                 .map_or(0, |stats| stats.remaining_bytes),
         );
     let limit = relieve(budget, usage, disk.shortfall());
-    low.get_or_insert(disk);
+    low.note(&disk);
     (limit, budget)
 }
 
@@ -2494,7 +2547,7 @@ fn target_limit(
     retention: &RetentionSettings,
     store_reserve: u64,
     incremental_reserve: u64,
-    low: &mut Option<LowDisk>,
+    low: &mut ShortDisks,
 ) -> (Option<u64>, target::RunningPrograms) {
     let budget = target_budget(retention, store_reserve, incremental_reserve);
     let Some(disk) = low_disk(retention, &config.target.root) else {
@@ -2502,7 +2555,7 @@ fn target_limit(
     };
     let usage = target::stats(&config.target.root).map_or(0, |stats| stats.bytes);
     let limit = relieve(budget, usage, disk.shortfall());
-    low.get_or_insert(disk);
+    low.note(&disk);
     (limit, target::RunningPrograms::Ignore)
 }
 

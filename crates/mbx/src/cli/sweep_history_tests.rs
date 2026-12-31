@@ -442,3 +442,30 @@ fn a_line_names_a_disk_that_was_short_of_space() {
         assert_eq!(lines[1]["short_disks"], json!([]), "automatic={automatic}");
     }
 }
+
+/// One disk counts once, under the path and with the shortfall that the
+/// collection found first.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_short_disk_is_remembered_once_as_it_was_first_found() {
+    let directory = tempfile::tempdir().unwrap();
+    let disk = |path: &Path, available| LowDisk {
+        path: path.to_owned(),
+        available,
+        min_free: 10,
+    };
+    // procfs is a filesystem of its own.
+    let found = [
+        disk(directory.path(), 1),
+        disk(&directory.path().join("not/created/yet"), 2),
+        disk(Path::new("/proc"), 3),
+        disk(directory.path(), 4),
+    ];
+    let mut disks = ShortDisks::default();
+
+    for disk in &found {
+        disks.note(disk);
+    }
+
+    assert_eq!(disks.iter().collect::<Vec<_>>(), [&found[0], &found[2]]);
+}

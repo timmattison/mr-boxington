@@ -4,7 +4,7 @@
 //! soon gone from both. The history stays, and tells later why a cache got
 //! smaller: what each collection removed, and which limit made it do so.
 
-use super::gc::FreeSpace;
+use super::gc::{FreeSpace, LowDisk, ShortDisks};
 use crate::build_server::inputs as build_server;
 use crate::config::{Config, RetentionSettings};
 use crate::rotating_log::{MAX_BYTES, RotatingLog};
@@ -250,6 +250,26 @@ impl StoreBudget {
     }
 }
 
+/// A disk that had less free space than `gc.min_free_size` asks for.
+#[derive(Debug, Serialize)]
+struct ShortDisk {
+    path: String,
+    free_bytes: u64,
+    min_free_bytes: u64,
+    shortfall_bytes: u64,
+}
+
+impl From<&LowDisk> for ShortDisk {
+    fn from(disk: &LowDisk) -> Self {
+        Self {
+            path: absolute(&disk.path),
+            free_bytes: disk.available,
+            min_free_bytes: disk.min_free,
+            shortfall_bytes: disk.shortfall(),
+        }
+    }
+}
+
 /// What a disk had free before and after a collection; `None` when it could
 /// not be measured.
 #[derive(Debug, Serialize)]
@@ -270,6 +290,7 @@ struct Line<'a> {
     trigger: &'a Trigger,
     settings: Settings,
     store_budget: &'a StoreBudget,
+    short_disks: Vec<ShortDisk>,
     classes: &'a Classes,
     free_space: Vec<DiskFreeSpace>,
 }
@@ -280,6 +301,7 @@ pub(super) struct Collection {
     started: jiff::Timestamp,
     free_before: FreeSpace,
     pub(super) store_budget: StoreBudget,
+    pub(super) short_disks: ShortDisks,
     pub(super) classes: Classes,
 }
 
@@ -291,6 +313,7 @@ impl Collection {
             started: jiff::Timestamp::now(),
             free_before: FreeSpace::measure(config, &crate::util::disk_space),
             store_budget: StoreBudget::default(),
+            short_disks: ShortDisks::default(),
             classes: Classes::default(),
         }
     }
@@ -345,6 +368,7 @@ impl Collection {
             trigger: &self.trigger,
             settings: Settings::new(config, retention),
             store_budget: &self.store_budget,
+            short_disks: self.short_disks.iter().map(ShortDisk::from).collect(),
             classes: &self.classes,
             free_space: self.free_space(config),
         })?;

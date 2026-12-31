@@ -2212,7 +2212,7 @@ fn a_short_disk_lowers_the_build_server_budget_before_other_tiers_are_sized() {
         ..always_short()
     };
     assert_eq!(
-        build_server_limit(&config, &roomy),
+        build_server_limit(&config, &roomy, &mut ShortDisks::default()),
         Some(1000),
         "the budget alone"
     );
@@ -2222,7 +2222,7 @@ fn a_short_disk_lowers_the_build_server_budget_before_other_tiers_are_sized() {
         ..always_short()
     };
     assert_eq!(
-        build_server_limit(&config, &short),
+        build_server_limit(&config, &short, &mut ShortDisks::default()),
         Some(0),
         "all of it, toward a shortfall larger than the inputs"
     );
