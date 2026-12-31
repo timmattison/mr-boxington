@@ -254,21 +254,27 @@ fn a_line_gives_what_each_other_class_lost() {
     }
 }
 
+/// Make `class` impossible to list, thus also to measure and to collect.
+fn break_class(config: &Config, class: &str) {
+    let broken = match class {
+        "targets" => config.target.root.join("v1"),
+        "incremental" => config.cache_dir.join("incremental"),
+        "generated" => config.cache_dir.join(crate::out_dir::ROOT),
+        _ => unreachable!("{class}"),
+    };
+    // A file where a directory is required fails listing on every platform,
+    // including when the tests run with root privileges.
+    std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+    std::fs::write(&broken, b"not a directory").unwrap();
+}
+
 #[test]
 fn a_class_that_cannot_be_measured_has_no_size() {
     for automatic in [false, true] {
         for class in ["targets", "incremental", "generated"] {
             let directory = tempfile::tempdir().unwrap();
             let config = swept_config(directory.path());
-            let broken = match class {
-                "targets" => config.target.root.join("v1"),
-                "incremental" => config.cache_dir.join("incremental"),
-                _ => config.cache_dir.join(crate::out_dir::ROOT),
-            };
-            // A file where a directory is required fails listing on every
-            // platform, including when the tests run with root privileges.
-            std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
-            std::fs::write(&broken, b"not a directory").unwrap();
+            break_class(&config, class);
             let retention = RetentionSettings::default();
 
             if automatic {
@@ -292,6 +298,97 @@ fn a_class_that_cannot_be_measured_has_no_size() {
                     "{name} with broken {class}, automatic={automatic}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn a_line_gives_the_lowered_budget_of_the_store_and_what_lowered_it() {
+    for automatic in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = swept_config(directory.path());
+        config.gc.max_bytes = 160;
+        let store = config.store_dir();
+        store_objects(&store, &[64]);
+        for (name, updated) in [("older", 1), ("newer", 2)] {
+            low_disk_view(
+                &config,
+                directory.path(),
+                name,
+                updated,
+                &[("artifact", 64)],
+                false,
+            );
+        }
+        let budget_under = |total: Option<u64>| {
+            let retention = RetentionSettings {
+                max_total_bytes: total,
+                min_free: None,
+                ..always_short()
+            };
+            collect(&config, &retention, automatic);
+            let line = history(&store).pop().unwrap();
+            assert_eq!(line["settings"]["gc_max_total_size"], json!(total));
+            line["store_budget"].clone()
+        };
+
+        assert_eq!(
+            budget_under(None),
+            json!({ "max_bytes": 160, "applied_bytes": 160, "lowered_by": null }),
+            "automatic={automatic}"
+        );
+        // The store holds 64 bytes, thus one of the two targets goes, and the
+        // other leaves 96 bytes for the store.
+        assert_eq!(
+            budget_under(Some(160)),
+            json!({
+                "max_bytes": 160,
+                "applied_bytes": 96,
+                "lowered_by": { "targets": 64, "incremental": 0, "generated": 0 },
+            }),
+            "automatic={automatic}"
+        );
+        assert_eq!(
+            budget_under(Some(4096)),
+            json!({ "max_bytes": 160, "applied_bytes": 160, "lowered_by": null }),
+            "automatic={automatic}: the other classes leave room for all of it"
+        );
+    }
+}
+
+/// The store gets no room beside a class of unknown size, and the line tells
+/// which class that is.
+#[test]
+fn a_line_names_the_class_that_left_the_store_no_budget() {
+    for automatic in [false, true] {
+        for class in ["targets", "incremental", "generated"] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut config = swept_config(directory.path());
+            config.gc.max_bytes = 160;
+            let store = config.store_dir();
+            store_objects(&store, &[64]);
+            break_class(&config, class);
+            let retention = RetentionSettings {
+                max_total_bytes: Some(160),
+                min_free: None,
+                ..always_short()
+            };
+
+            if automatic {
+                run_automatic(&config, &retention).unwrap();
+            } else {
+                let _ = gc::run(&config, None, false, false, None, &retention);
+            }
+
+            let line = &history(&store)[0];
+            let mut others = json!({ "targets": 0, "incremental": 0, "generated": 0 });
+            others[class] = json!(null);
+            assert_eq!(
+                line["store_budget"],
+                json!({ "max_bytes": 160, "applied_bytes": 0, "lowered_by": others }),
+                "{class}, automatic={automatic}"
+            );
+            assert_eq!(line["classes"]["action_store"]["removed_bytes"], 64);
         }
     }
 }
