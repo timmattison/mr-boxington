@@ -2,6 +2,7 @@ use super::gc_tests::{always_short, build_server_input, low_disk_view};
 use super::sweep_history::Class;
 use super::*;
 use crate::build_server::inputs as build_server;
+use crate::pass_failure::Failing;
 use mbx_cache_core::{CacheDigest, LocalCas};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -191,6 +192,22 @@ fn other_classes(config: &Config) -> [(&'static str, u64); 4] {
     ]
 }
 
+/// Learned incremental state of `bytes` bytes and its bookkeeping, for a
+/// checkout in `root`.
+fn incremental_session(config: &Config, root: &Path, bytes: usize) {
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let checkout =
+        crate::incremental::touch(&config.cache_dir.join("incremental"), &workspace).unwrap();
+    let session = checkout
+        .directory
+        .join("blake3/unit/widget-0abc/s-1-a-finished");
+    std::fs::create_dir_all(&session).unwrap();
+    std::fs::write(session.join("dep-graph.bin"), vec![0; bytes]).unwrap();
+    crate::filetime_compat::set_file_mtime(&session, filetime::FileTime::from_unix_time(1, 0))
+        .unwrap();
+}
+
 #[test]
 fn a_line_gives_what_each_other_class_lost() {
     for automatic in [false, true] {
@@ -206,18 +223,7 @@ fn a_line_gives_what_each_other_class_lost() {
                 false,
             );
         }
-        let workspace = directory.path().join("workspace");
-        std::fs::create_dir_all(&workspace).unwrap();
-        let checkout =
-            crate::incremental::touch(&config.cache_dir.join("incremental"), &workspace).unwrap();
-        let session = checkout
-            .directory
-            .join("blake3/unit/widget-0abc/s-1-a-finished");
-        std::fs::create_dir_all(&session).unwrap();
-        std::fs::write(session.join("dep-graph.bin"), [0; 200]).unwrap();
-        crate::filetime_compat::set_file_mtime(&session, filetime::FileTime::from_unix_time(1, 0))
-            .unwrap();
-        drop(checkout);
+        incremental_session(&config, directory.path(), 200);
         for name in ["1".repeat(64), "2".repeat(64)] {
             let tree = config.cache_dir.join(crate::out_dir::ROOT).join(name);
             std::fs::create_dir_all(&tree).unwrap();
@@ -440,6 +446,40 @@ fn a_line_names_the_class_that_left_the_store_no_budget() {
             );
             assert_eq!(line["classes"]["action_store"]["removed_bytes"], 64);
         }
+    }
+}
+
+/// A collection can fail and leave a class that still can be measured. Its size
+/// then counts as that of any other class does.
+#[test]
+fn a_failed_collection_does_not_hide_the_size_that_lowered_the_budget() {
+    for automatic in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = swept_config(directory.path());
+        config.gc.max_bytes = 4096;
+        incremental_session(&config, directory.path(), 200);
+        let retention = RetentionSettings {
+            max_total_bytes: Some(4096),
+            min_free: None,
+            ..always_short()
+        };
+        let _failing = Failing::collections_of("incremental");
+
+        collect(&config, &retention, automatic);
+
+        let [_, (_, held), ..] = other_classes(&config);
+        assert!(held >= 200, "the state is still there: {held}");
+        let line = &history(&config.store_dir())[0];
+        assert_eq!(
+            line["store_budget"],
+            json!({
+                "max_bytes": 4096,
+                "applied_bytes": 4096 - held,
+                "lowered_by": { "targets": 0, "incremental": held, "generated": 0 },
+            }),
+            "automatic={automatic}"
+        );
+        assert_eq!(line["classes"]["incremental"]["after_bytes"], held);
     }
 }
 
