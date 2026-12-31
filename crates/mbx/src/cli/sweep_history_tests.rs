@@ -392,3 +392,53 @@ fn a_line_names_the_class_that_left_the_store_no_budget() {
         }
     }
 }
+
+#[test]
+fn a_line_names_a_disk_that_was_short_of_space() {
+    for automatic in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = swept_config(directory.path());
+        config.gc.max_bytes = 100;
+        let store = config.store_dir();
+        store_objects(&store, &[90, 60, 30]);
+        let short = always_short();
+        let Some(crate::config::MinFree::Bytes(min_free)) = short.min_free else {
+            unreachable!("the fixture asks for a number of bytes")
+        };
+        let roomy = RetentionSettings {
+            min_free: Some(crate::config::MinFree::Bytes(0)),
+            ..always_short()
+        };
+
+        collect(&config, &short, automatic);
+        collect(&config, &roomy, automatic);
+
+        let lines = history(&store);
+        let disks = lines[0]["short_disks"].as_array().unwrap();
+        assert_eq!(disks.len(), 1, "one disk holds the cache and the targets");
+        let free = disks[0]["free_bytes"].as_u64().unwrap();
+        assert!(free > 0);
+        assert_eq!(
+            disks[0],
+            json!({
+                "path": config.cache_dir.to_str().unwrap(),
+                "free_bytes": free,
+                "min_free_bytes": min_free,
+                "shortfall_bytes": min_free - free,
+            }),
+            "automatic={automatic}"
+        );
+        // The budget took a part of the store, and the short disk the rest.
+        assert_eq!(
+            lines[0]["classes"]["action_store"],
+            json!({
+                "before_bytes": 180,
+                "after_bytes": 0,
+                "removed_count": 3,
+                "removed_bytes": 180,
+            }),
+            "automatic={automatic}"
+        );
+        assert_eq!(lines[1]["short_disks"], json!([]), "automatic={automatic}");
+    }
+}
