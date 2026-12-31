@@ -430,7 +430,8 @@ the order for checkouts you list.
 `mbx gc` prints the `target.max_size` warning. A background sweep does not add
 that warning to the next build's report. Instead it writes it to
 `gc/v1/sweep.log` in the directory `mbx cache dir` prints, and each sweep starts
-that log afresh.
+that log afresh. To see what earlier collections removed, and why, read the
+[history of collections](#collection-history).
 
 Removing a target directory never removes cached compilations from the store.
 When the store itself must shrink, compilations no live checkout uses go
@@ -825,6 +826,78 @@ restores them. They stay until a collection has to evict something.
 
 The action-store budget covers action objects and results. Prediction data,
 checkout records, and temporary downloads add overhead.
+
+### History of collections {#collection-history}
+
+Each collection appends one line of JSON to `gc/v1/sweep-history.jsonl` in the
+directory `mbx cache dir` prints. The line tells what the collection removed,
+and which budget or short disk was the reason. Automatic sweeps and `mbx gc`
+both write a line, also when they removed nothing. `mbx gc --dry-run` writes
+none.
+
+This command lists the collections that removed more than 10 GiB from the action
+store, the oldest first:
+
+```sh
+cd "$(mbx cache dir)/gc/v1"
+cat sweep-history.jsonl.1 sweep-history.jsonl 2>/dev/null | jq -R '
+  fromjson?
+  | select(.classes.action_store.removed_bytes > 10 * 1024 * 1024 * 1024)
+  | {started, trigger, flags, store_budget, short_disks,
+     removed_bytes: .classes.action_store.removed_bytes}'
+```
+
+`fromjson?` skips a line that a full disk cut short. In this result, the managed
+targets left the action store only 40 GiB of a `gc.max_total_size` of 100 GiB:
+
+```json
+{
+  "started": "2026-12-31T02:11:04.123Z",
+  "trigger": "automatic",
+  "flags": null,
+  "store_budget": {
+    "max_bytes": 107374182400,
+    "applied_bytes": 42949672960,
+    "lowered_by": {
+      "targets": 64424509440,
+      "incremental": 0,
+      "generated": 0
+    }
+  },
+  "short_disks": [],
+  "removed_bytes": 34359738368
+}
+```
+
+Each line has these fields. All sizes are in bytes, and a size is `null` when mbx
+could not measure it.
+
+| Field | Contents |
+| --- | --- |
+| `v` | Version of the line, now `1` |
+| `mbx_version`, `pid` | The mbx version and the process that collected |
+| `started`, `finished` | Times in UTC, in ISO 8601 |
+| `trigger` | `automatic` for a sweep that a build started, `explicit` for `mbx gc` |
+| `flags` | For `mbx gc` only: `max_size` and `rustc_version`, each present when you gave the flag |
+| `settings` | The settings that applied: `gc_max_size`, `gc_max_total_size`, `gc_min_free_size`, `target_max_size`, `gc_incremental_max_size`, and `cache_executables`. A limit that is off is `null` |
+| `store_budget` | `max_bytes` is `--max-size`, or else `gc.max_size`. `applied_bytes` is the budget that the collection held the action store to |
+| `store_budget.lowered_by` | What `targets`, `incremental`, and `generated` held when `gc.max_total_size` made `applied_bytes` less than `max_bytes`, and `null` when it did not. A class here with the size `null` leaves the store no budget |
+| `short_disks` | Each disk that had less free space than `gc.min_free_size` asks for: `path`, `free_bytes`, `min_free_bytes`, and `shortfall_bytes`, as the collection first found it |
+| `classes` | `before_bytes`, `after_bytes`, `removed_count`, and `removed_bytes` for each of `action_store`, `targets` (managed targets), `incremental` (learned incremental state), `generated` (generated source trees), and `build_server` (inputs of a [build server](/build-servers)) |
+| `executables_first` | `removed_count` and `removed_bytes` of the test binaries and executables that left the action store before all else because [`cache_executables`](/limits#test-binaries-and-executables) is off. They are also in `classes.action_store` |
+| `free_space` | `path`, `before_bytes`, and `after_bytes` for the cache disk, and for the disk of a custom `target.root` |
+
+`removed_bytes` is the same logical size that `mbx gc` reports. It can be more
+than `before_bytes` minus `after_bytes`, because it also counts data that the
+size of the class leaves out: prediction data, old session records, and abandoned
+downloads for `action_store`, and unused units of
+[ordinary target directories](#ordinary-target-directories) for `targets`.
+
+Before a line that would take the file to 8 MiB, mbx renames the file to
+`sweep-history.jsonl.1`, which replaces the older one. The two files together
+stay below 16 MiB. If mbx cannot write a line, for example because the disk is
+full, the collection continues, and logs the error under `MBX_LOG=debug`. A
+collection that is killed writes no line.
 
 ## Ordinary target directories {#ordinary-target-directories}
 
