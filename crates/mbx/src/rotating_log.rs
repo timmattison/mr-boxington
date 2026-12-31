@@ -1,6 +1,7 @@
 //! JSON-lines logs that keep two generations of a limited size.
 use eyre::Result;
-use std::io::Write;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// The size that a generation of each log of mbx stays below.
@@ -22,7 +23,8 @@ pub(crate) struct RotatingLog {
 
 impl RotatingLog {
     /// Append `line`, which ends with its newline, in a single O_APPEND write,
-    /// and rotate first when the file has no room for it.
+    /// and rotate first when the file has no room for it. When the file ends in
+    /// a torn line, end that one first, so that a reader loses only it.
     ///
     /// Best effort: the caller decides what a line that was not written costs.
     pub(crate) fn append(&self, dir: &Path, line: &[u8]) -> Result<()> {
@@ -33,16 +35,24 @@ impl RotatingLog {
         }
         let mut file = std::fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(path)?;
-        write_line(&mut file, line)
+        if ends_in_a_torn_line(&mut file) {
+            // In one write with the line, as another writer can come between two.
+            write_line(&mut file, &[b"\n", line].concat())
+        } else {
+            write_line(&mut file, line)
+        }
     }
 
-    /// Whether `line` takes the file at `path` to the limit. An empty file never
-    /// is full, because a rotation makes no more room for a longer line.
+    /// Whether `line`, and a newline before it, takes the file at `path` to the
+    /// limit. An empty file never is full, because a rotation makes no more room
+    /// for a longer line.
     fn is_full(&self, path: &Path, line: &[u8]) -> bool {
+        let added = line.len() as u64 + 1;
         std::fs::metadata(path).is_ok_and(|metadata| {
-            metadata.len() > 0 && metadata.len().saturating_add(line.len() as u64) >= self.max_bytes
+            metadata.len() > 0 && metadata.len().saturating_add(added) >= self.max_bytes
         })
     }
 
@@ -63,6 +73,13 @@ impl RotatingLog {
         }
         Ok(())
     }
+}
+
+/// Whether the last write to `file` was cut short, as a full disk does. A file
+/// that cannot be read counts as whole.
+fn ends_in_a_torn_line(file: &mut File) -> bool {
+    let mut last = [0];
+    file.seek(SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() && last != *b"\n"
 }
 
 fn write_line(file: &mut impl Write, line: &[u8]) -> Result<()> {
