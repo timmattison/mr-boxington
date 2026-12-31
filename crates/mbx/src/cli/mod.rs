@@ -27,6 +27,7 @@ mod explain;
 mod gc;
 pub(crate) use gc::{schedule_sweep_after_compile, spawn_collector_from};
 pub mod launch;
+mod limits_record;
 mod mascot;
 mod nextest_width;
 mod plain_progress;

@@ -25,6 +25,7 @@ fn combined_budget_respects_component_caps_and_occupied_reserves() {
         max_growth_bytes: None,
         evict_executables_first: false,
         cache_executables: true,
+        limits_source: Default::default(),
     };
 
     assert_eq!(target_budget(&retention, 70, 10), Some(20));
@@ -231,6 +232,7 @@ pub(super) fn always_short() -> RetentionSettings {
         target_precedence: Default::default(),
         evict_executables_first: false,
         cache_executables: true,
+        limits_source: Default::default(),
     }
 }
 

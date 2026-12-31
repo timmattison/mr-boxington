@@ -13,6 +13,8 @@ use mbx_cache_core::{
 };
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use usage_config::{EnvLayer, FileLayer, FileScope, Layers};
 
@@ -1590,6 +1592,68 @@ pub(crate) struct RetentionSettings {
     /// `cache_executables` as it is set. The history of the collections names
     /// it, and `evict_executables_first` is what a collection does about it.
     pub cache_executables: bool,
+    pub limits_source: LimitsSource,
+}
+
+/// Where the size limits of a collection come from.
+///
+/// The defaults suit a store that nobody sized. A collection that has only
+/// those must know it, because the store can be one that a config file sized
+/// and that this process did not find.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LimitsSource {
+    /// The global config file at this path, also when it sets no limit.
+    File(PathBuf),
+    /// The defaults, because there was no config file.
+    Defaults {
+        /// Where the file was not, or `None` without a config directory.
+        looked_for: Option<PathBuf>,
+    },
+}
+
+impl Default for LimitsSource {
+    fn default() -> Self {
+        Self::Defaults { looked_for: None }
+    }
+}
+
+/// The global config file as a layer.
+///
+/// The layer takes a file that is not there for an empty one. This type also
+/// tells, after a load, which of the two it was.
+struct GlobalFile {
+    path: PathBuf,
+    layer: FileLayer,
+    found: Arc<AtomicBool>,
+}
+
+impl GlobalFile {
+    fn at(path: impl Into<PathBuf>) -> Self {
+        Self::reading(path.into(), |text| text.to_owned())
+    }
+
+    /// The file at `path`, as if it had `contents`. It must exist: the layer
+    /// asks for no text of a file that does not.
+    fn with_contents(path: &Path, contents: String) -> Self {
+        Self::reading(path.to_owned(), move |_| contents.clone())
+    }
+
+    fn reading(path: PathBuf, text: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
+        let found = Arc::new(AtomicBool::new(false));
+        let layer = FileLayer::at(&path, FileScope::Global).preprocess({
+            let found = Arc::clone(&found);
+            move |read| {
+                found.store(true, Ordering::Relaxed);
+                Ok(text(read))
+            }
+        });
+        Self { path, layer, found }
+    }
+
+    /// Whether a load read the file.
+    fn found(&self) -> bool {
+        self.found.load(Ordering::Relaxed)
+    }
 }
 
 impl RetentionSettings {
@@ -1831,6 +1895,7 @@ impl Default for RetentionSettings {
             max_growth_bytes: None,
             evict_executables_first: !looks_up_executables(true, DEFAULT_CACHE_EXECUTABLES),
             cache_executables: DEFAULT_CACHE_EXECUTABLES,
+            limits_source: LimitsSource::default(),
         }
     }
 }
@@ -1880,14 +1945,14 @@ impl Config {
 
     fn load_from_environment() -> Result<(Self, CliSettings)> {
         let env = EnvLayer::from_process();
-        let file = config_file_path().map(|path| FileLayer::at(path, FileScope::Global));
+        let file = config_file_path().map(GlobalFile::at);
         Self::from_layers_for_cli(&env, file.as_ref())
             .map_err(|error| with_repair_hints(error, &env, file.as_ref()))
     }
 
     fn from_layers_for_cli(
         env: &EnvLayer,
-        file: Option<&FileLayer>,
+        file: Option<&GlobalFile>,
     ) -> Result<(Self, CliSettings)> {
         Self::from_layers_measuring(
             env,
@@ -1900,14 +1965,14 @@ impl Config {
 
     fn from_layers_measuring(
         env: &EnvLayer,
-        file: Option<&FileLayer>,
+        file: Option<&GlobalFile>,
         measure_disk: impl Fn(&Path) -> Option<u64>,
         measure_memory: impl Fn() -> Option<u64>,
         measure_cpus: impl Fn() -> u64,
     ) -> Result<(Self, CliSettings)> {
         let mut layers = Layers::new().then(env);
         if let Some(file) = file {
-            layers = layers.then(file);
+            layers = layers.then(&file.layer);
         }
         let resolved = resolve_layers(layers)?;
         let mut removed_incremental_cap = false;
@@ -1937,6 +2002,7 @@ impl Config {
         let (config, mut settings) =
             Self::from_raw_measuring(raw, measure_disk, measure_memory, measure_cpus)?;
         settings.removed_incremental_cap = removed_incremental_cap;
+        settings.retention.limits_source = limits_source(file);
         settings.retired_seed_setting =
             resolved
                 .origin_key("seed_incremental")
@@ -2111,6 +2177,8 @@ impl Config {
             },
             evict_executables_first: !looks_up_executables(raw.cache_links, raw.cache_executables),
             cache_executables: raw.cache_executables,
+            // The raw settings do not tell; the caller has the layers.
+            limits_source: LimitsSource::default(),
         };
         let mode = raw.remote.mode.parse().wrap_err(Invalid("remote.mode"))?;
         let s3_conditional_writes = raw
@@ -2742,6 +2810,16 @@ impl std::fmt::Display for Invalid {
     }
 }
 
+/// Where the limits come from, after the layers were read.
+fn limits_source(file: Option<&GlobalFile>) -> LimitsSource {
+    match file {
+        Some(file) if file.found() => LimitsSource::File(file.path.clone()),
+        _ => LimitsSource::Defaults {
+            looked_for: file.map(|file| file.path.clone()),
+        },
+    }
+}
+
 fn is_retired_setting(warning: &usage_config::Warning) -> bool {
     warning.kind == usage_config::WarningKind::UnknownSetting
         && warning.origin.as_ref().is_some_and(|origin| {
@@ -2760,11 +2838,11 @@ fn is_retired_setting(warning: &usage_config::Warning) -> bool {
 fn with_repair_hints(
     error: jdx_err::Report,
     env: &EnvLayer,
-    file: Option<&FileLayer>,
+    file: Option<&GlobalFile>,
 ) -> jdx_err::Report {
     let mut layers = Layers::new().then(env);
     if let Some(file) = file {
-        layers = layers.then(file);
+        layers = layers.then(&file.layer);
     }
     let Ok(resolved) = resolve_layers(layers) else {
         return error;
@@ -2858,9 +2936,9 @@ fn resolve_settings_from(env: Option<&EnvLayer>) -> Result<usage_config::Resolve
     if let Some(env) = env {
         layers = layers.then(env);
     }
-    let file = config_file_path().map(|path| FileLayer::at(path, FileScope::Global));
+    let file = config_file_path().map(GlobalFile::at);
     if let Some(file) = &file {
-        layers = layers.then(file);
+        layers = layers.then(&file.layer);
     }
     resolve_layers(layers)
 }
@@ -2871,7 +2949,7 @@ fn resolve_settings_from(env: Option<&EnvLayer>) -> Result<usage_config::Resolve
 /// `path` must exist, because the file layer treats a missing file as empty
 /// before it ever reaches the text it is handed here.
 pub(crate) fn check_global_file(path: &Path, contents: String) -> Result<()> {
-    let file = FileLayer::at(path, FileScope::Global).preprocess(move |_| Ok(contents.clone()));
+    let file = GlobalFile::with_contents(path, contents);
     Config::from_layers_for_cli(&EnvLayer::new(Vec::<(String, String)>::new()), Some(&file))
         .map(|_| ())
 }
@@ -3014,7 +3092,7 @@ mod tests {
         let file = file.map(|contents| {
             let path = directory.path().join("config.toml");
             std::fs::write(&path, contents).unwrap();
-            FileLayer::at(path, FileScope::Global)
+            GlobalFile::at(path)
         });
         Config::from_layers_measuring(&env, file.as_ref(), measure_disk, || Some(32 * GIB), || 8)
     }
@@ -4750,7 +4828,7 @@ default = "rust-lld"
         )
         .unwrap();
         let env = EnvLayer::new(Vec::<(String, String)>::new());
-        let file = FileLayer::at(&path, FileScope::Global);
+        let file = GlobalFile::at(&path);
         let error = Config::from_layers_for_cli(&env, Some(&file)).unwrap_err();
         let message = format!("{:#}", with_repair_hints(error, &env, Some(&file)));
         assert!(message.contains("invalid gc.interval"), "{message}");
@@ -4762,6 +4840,30 @@ default = "rust-lld"
             !message.contains("learned_incremental_max_size"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_config_file_is_a_source_of_limits_only_when_it_exists() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let source = || {
+            let env = EnvLayer::new(Vec::<(String, String)>::new());
+            Config::from_layers_for_cli(&env, Some(&GlobalFile::at(&path)))
+                .unwrap()
+                .1
+                .retention
+                .limits_source
+        };
+
+        assert_eq!(
+            source(),
+            LimitsSource::Defaults {
+                looked_for: Some(path.clone())
+            }
+        );
+        // The defaults are what the person who wrote an empty file asked for.
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(source(), LimitsSource::File(path.clone()));
     }
 
     #[test]

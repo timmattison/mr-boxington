@@ -2,7 +2,7 @@ use super::cache::{
     GcActionStoreReport, GcBuildServerReport, GcGeneratedReport, GcIncrementalReport, GcReport,
     GcTargetReport, print_json,
 };
-use super::sweep_history;
+use super::{limits_record, sweep_history};
 use crate::build_server::inputs as build_server;
 use crate::config::{Config, RetentionSettings, SweepTriggers};
 use crate::{store, target};
@@ -309,6 +309,7 @@ pub(super) fn run(
                 history.store_sweep_failed(stored_bytes(&store));
                 low_disk.add_to(&mut history);
                 history.record(config, retention);
+                limits_record::settle(config, retention);
             }
             if !json {
                 for line in low_disk_notice.into_iter().chain(target_lines) {
@@ -375,6 +376,7 @@ pub(super) fn run(
         // early with everything else already removed.
         record_free_space(config);
         history.record(config, retention);
+        limits_record::settle(config, retention);
     }
     let final_non_store_bytes =
         remeasured_non_store_bytes(config, retention, non_store_bytes, low_disk_freed);
@@ -1188,6 +1190,7 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
     );
     warn_if_still_low(config, retention);
     history.record(config, retention);
+    limits_record::settle(config, retention);
     sweep
 }
 

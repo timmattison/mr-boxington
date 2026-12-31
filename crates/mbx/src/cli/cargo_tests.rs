@@ -370,6 +370,7 @@ fn the_first_run_notice_states_the_resolved_caps() {
         max_growth_bytes: None,
         evict_executables_first: false,
         cache_executables: true,
+        limits_source: Default::default(),
     };
 
     let notice = first_run_notice(&config, &retention, false);
@@ -405,6 +406,7 @@ fn the_first_run_notice_omits_limits_that_are_off() {
         max_growth_bytes: None,
         evict_executables_first: false,
         cache_executables: true,
+        limits_source: Default::default(),
     };
 
     let notice = first_run_notice(&config, &retention, false);
