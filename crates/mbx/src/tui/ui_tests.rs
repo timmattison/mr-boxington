@@ -1,3 +1,5 @@
+use super::super::store_walk::StoreUsage;
+use super::super::store_walk::tests::{HeldWalks, stats};
 use super::*;
 use crate::events::{ActionDetail, EventWriter};
 use ratatui::backend::TestBackend;
@@ -207,7 +209,7 @@ fn capacity_handles_over_budget_and_zero_budget() {
     let store = tempfile::tempdir().unwrap();
     let mut app = App::new(store.path(), 50);
     app.store_budget = Some(1000);
-    app.store_stats = Some(crate::store::StoreStats {
+    app.store_usage = StoreUsage::Known(crate::store::StoreStats {
         object_bytes: 1500,
         ..Default::default()
     });
@@ -216,7 +218,7 @@ fn capacity_handles_over_budget_and_zero_budget() {
     app.store_budget = Some(0);
     assert!(render(&app, 80, 24).contains("zero budget"));
     assert!(render(&app, 120, 36).contains("zero budget"));
-    app.store_stats = None;
+    app.store_usage = StoreUsage::Unavailable;
     assert!(render(&app, 80, 24).contains("Store usage unavailable"));
 }
 
@@ -366,5 +368,72 @@ fn wheel_scrolls_store_and_insights() {
             },
             0
         );
+    }
+}
+
+/// The Store tab at a size of each layout.
+fn store_screens(app: &mut App) -> [String; 2] {
+    app.select_tab(Tab::Store);
+    [render(app, 80, 24), render(app, 120, 36)]
+}
+
+/// A short path, which leaves the wide layout its panels on each platform.
+const NO_STORE: &str = "/mbx-no-such-store";
+
+#[test]
+fn the_first_store_walk_shows_that_it_reads_the_store() {
+    let (walks, walk) = HeldWalks::new();
+    let mut app = App::with_store_walk(Path::new(NO_STORE), 50, walk);
+    walks.wait_for_start();
+    app.tick(50);
+    for screen in store_screens(&mut app) {
+        // One time in the header, and one time on the Store screen.
+        assert_eq!(screen.matches("Reading the store…").count(), 2, "{screen}");
+        assert!(!screen.contains("unavailable"), "{screen}");
+    }
+    // The sharing estimate starts from the totals, so it is on its way too. The
+    // narrow report needs a scroll to show it.
+    let [_, wide] = store_screens(&mut app);
+    assert!(wide.contains("Calculating workspace sharing…"), "{wide}");
+}
+
+#[test]
+fn a_store_walk_with_no_result_shows_that_the_usage_is_unavailable() {
+    for end in [
+        |walks: &HeldWalks| walks.release(None),
+        HeldWalks::lose_worker,
+    ] {
+        let (walks, walk) = HeldWalks::new();
+        let mut app = App::with_store_walk(Path::new(NO_STORE), 50, walk);
+        end(&walks);
+        app.wait_for_store();
+        app.tick(50);
+        for screen in store_screens(&mut app) {
+            assert_eq!(
+                screen.matches("Store usage unavailable").count(),
+                2,
+                "{screen}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_later_store_walk_keeps_the_last_totals_on_the_screen() {
+    let (walks, walk) = HeldWalks::new();
+    let mut app = App::with_store_walk(Path::new(NO_STORE), 50, walk);
+    walks.wait_for_start();
+    walks.release(Some(stats(7)));
+    app.wait_for_store();
+    app.tick(50);
+    walks.advance(Duration::from_secs(60));
+    app.refresh_store();
+    walks.wait_for_start();
+    app.tick(50);
+    let [narrow, wide] = store_screens(&mut app);
+    assert!(narrow.contains("objects:        7 (7.0 KiB)"), "{narrow}");
+    assert!(wide.contains("7 objects · 7.0 KiB"), "{wide}");
+    for screen in [narrow, wide] {
+        assert!(screen.contains("7.0 KiB · budget unavailable"), "{screen}");
     }
 }

@@ -14,6 +14,7 @@ mod app;
 mod dashboard;
 mod health;
 mod insights;
+mod store_walk;
 mod theme;
 mod ui;
 
@@ -40,10 +41,11 @@ use std::time::{Duration, Instant};
 /// nothing measurable.
 const TICK: Duration = Duration::from_millis(250);
 
-/// How often the store's own totals are re-read.
+/// How often the savings are re-read, and the least time between two walks of
+/// the store for its totals.
 ///
 /// These change when a sweep runs, not when a crate compiles, so they do not
-/// need a tick of their own.
+/// need a tick of their own. See `store_walk` for the walk.
 const STORE_REFRESH: Duration = Duration::from_secs(2);
 
 /// The most streams to follow at once.
@@ -190,9 +192,10 @@ fn handle_key(app: &mut App, key: KeyEvent, area: Rect) -> bool {
 /// For a pipe, a CI log, or a quick look without taking over the terminal.
 fn snapshot(store: &Path) {
     let mut app = App::new(store, MAX_FOLLOWED);
+    app.wait_for_store();
     app.tick(MAX_FOLLOWED);
     println!("store: {}", store.display());
-    if let Some(stats) = &app.store_stats {
+    if let Ok(stats) = app.store_usage.totals() {
         println!(
             "objects: {} ({}); action results: {} ({})",
             stats.objects,

@@ -9006,6 +9006,31 @@ mod session_events {
             "a build that records nothing should leave no session directory"
         );
     }
+
+    #[test]
+    fn a_snapshot_prints_the_totals_of_the_store() {
+        let store = tempfile::tempdir().unwrap();
+        for (path, bytes) in [
+            ("actions/cas/v1/aa/first", 1000),
+            ("actions/cas/v1/bb/second", 24),
+            ("actions/action-results/v1/cc/result", 512),
+        ] {
+            let path = store.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![0; bytes]).unwrap();
+        }
+
+        // A snapshot has no input to keep alive, so it waits for the totals
+        // that the dashboard would fill in later.
+        let snapshot = mbx(store.path(), &["tui", "--once"]);
+
+        assert!(
+            snapshot
+                .lines()
+                .any(|line| line == "objects: 2 (1.0 KiB); action results: 1 (512 B)"),
+            "{snapshot}"
+        );
+    }
 }
 
 /// Managed target directories rest on a symlink standing in for `target`, and

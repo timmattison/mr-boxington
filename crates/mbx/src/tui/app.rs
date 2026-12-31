@@ -4,6 +4,7 @@
 //! terminal: every screen is a function of this struct, and this struct is a
 //! function of the events read so far.
 
+use super::store_walk::{StoreUsage, StoreWalk};
 use crate::events::{ActionOutcome, SessionEvent, SessionState, SessionTail};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -188,7 +189,8 @@ pub(crate) struct App {
     pub store_scroll: usize,
     pub cheeky: bool,
     pub paused: bool,
-    pub store_stats: Option<crate::store::StoreStats>,
+    pub store_usage: StoreUsage,
+    store_walk: StoreWalk,
     pub savings: crate::savings::Tally,
     pub sharing: Option<crate::stats::SharingEstimate>,
     pub health: super::health::Health,
@@ -201,6 +203,12 @@ pub(crate) struct App {
 
 impl App {
     pub(crate) fn new(store: &Path, limit: usize) -> Self {
+        let walk = StoreWalk::new(|store| crate::store::stats(store).ok(), Instant::now);
+        Self::with_store_walk(store, limit, walk)
+    }
+
+    /// A dashboard that gets the store totals from `store_walk`.
+    pub(super) fn with_store_walk(store: &Path, limit: usize, store_walk: StoreWalk) -> Self {
         let mut app = Self {
             store: store.to_path_buf(),
             tails: Vec::new(),
@@ -212,7 +220,8 @@ impl App {
             store_scroll: 0,
             cheeky: true,
             paused: false,
-            store_stats: None,
+            store_usage: StoreUsage::Reading,
+            store_walk,
             savings: crate::savings::Tally::default(),
             sharing: None,
             health: super::health::Health::default(),
@@ -233,6 +242,11 @@ impl App {
     /// Pick up streams that have appeared since the last look, and read what
     /// every known stream has appended.
     pub(crate) fn tick(&mut self, limit: usize) {
+        // Also during a pause: a pause starts no walk, but one that already
+        // runs ends, and the screen must not say that it still reads the store.
+        if let Some(usage) = self.store_walk.take() {
+            self.store_usage = usage;
+        }
         if self.paused {
             return;
         }
@@ -288,8 +302,10 @@ impl App {
         self.refresh_sharing();
     }
 
+    /// Whether the sharing estimate is on its way. It starts from the store
+    /// totals, so it waits for the first walk.
     pub(crate) fn sharing_loading(&self) -> bool {
-        self.sharing_worker.is_some()
+        self.sharing_worker.is_some() || matches!(self.store_usage, StoreUsage::Reading)
     }
 
     fn refresh_sharing(&mut self) {
@@ -316,7 +332,7 @@ impl App {
         {
             return;
         }
-        let Some(stats) = &self.store_stats else {
+        let Ok(stats) = self.store_usage.totals() else {
             return;
         };
         let bytes = stats.total_bytes();
@@ -350,13 +366,20 @@ impl App {
         if self.paused {
             return;
         }
-        self.store_stats = crate::store::stats(&self.store).ok();
+        self.store_walk.start_if_due(&self.store);
         self.savings = crate::savings::read_tally(&self.store);
         self.health.observe_evictions(
             Instant::now(),
             self.savings.since_secs,
             self.savings.freed_store_bytes,
         );
+    }
+
+    /// Wait for the store walk that runs. The next tick shows its totals.
+    ///
+    /// Only for a caller with no input to read.
+    pub(crate) fn wait_for_store(&mut self) {
+        self.store_walk.wait();
     }
 
     pub(crate) fn sessions(&self) -> impl Iterator<Item = &Session> {
