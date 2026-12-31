@@ -886,8 +886,16 @@ collection of the class failed, because it can remove data before it fails.
 | `store_budget.lowered_by` | What `targets`, `incremental`, and `generated` held when `gc.max_total_size` made `applied_bytes` less than `max_bytes`, and `null` when it did not. A class here with the size `null` leaves the store no budget |
 | `short_disks` | Each disk that had less free space than `gc.min_free_size` asks for: `path`, `free_bytes`, `min_free_bytes`, and `shortfall_bytes`, as the collection first found it |
 | `classes` | `before_bytes`, `after_bytes`, `removed_count`, and `removed_bytes` for each of `action_store`, `targets` (managed targets), `incremental` (learned incremental state), `generated` (generated source trees), and `build_server` (inputs of a [build server](/build-servers)) |
-| `executables_first` | `removed_count` and `removed_bytes` of the test binaries and executables that left the action store before all else because [`cache_executables`](/limits#test-binaries-and-executables) is off. They are also in `classes.action_store` |
+| `executables_first` | `removed_count` and `removed_bytes` of the objects that left the action store before all else, because only results of test binaries and executables use them and [`cache_executables`](/limits#test-binaries-and-executables) is off. One program is more than one object. They are also in `classes.action_store` |
 | `free_space` | `path`, `before_bytes`, and `after_bytes` for the cache disk, and for the disk of a custom `target.root` |
+
+`removed_count` counts different things in each class:
+
+- `action_store`: objects and action results
+- `targets`: whole target directories, and unused units of directories that stay
+- `incremental`: whole units, and finished rustc sessions of units that stay
+- `generated`: source trees, and abandoned copies of them
+- `build_server`: inputs, and abandoned sandboxes
 
 `removed_bytes` is the same logical size that `mbx gc` reports. It can be more
 than `before_bytes` minus `after_bytes`, because it also counts data that the
