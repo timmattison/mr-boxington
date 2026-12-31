@@ -127,6 +127,8 @@ pub(super) fn run(
     // machines is held to its own. First, so the limits below see the disk
     // it gave back.
     let build_server = collect_build_server_first(config, retention, dry_run);
+    history.classes.build_server =
+        sweep_history::Class::build_server(config, build_server.as_ref());
     let mut low_disk = None;
     let store_reserve = occupied_store_budget(config, retention, max_bytes);
     let (incremental_limit, incremental_budget) =
@@ -144,6 +146,9 @@ pub(super) fn run(
         dry_run,
         &mut accounting_complete,
     );
+    if accounting_complete {
+        history.classes.generated = sweep_history::Class::first(&generated);
+    }
     let incremental = match crate::incremental::collect(
         &config.cache_dir.join("incremental"),
         incremental_limit.map(|share| share.saturating_sub(generated.remaining_bytes)),
@@ -154,7 +159,10 @@ pub(super) fn run(
         // The budget compilers check their state against.
         retention.incremental_max_bytes,
     ) {
-        Ok(outcome) => outcome,
+        Ok(outcome) => {
+            history.classes.incremental = sweep_history::Class::first(&outcome);
+            outcome
+        }
         Err(error) => {
             log::warn!("learned incremental state was not collected: {error}");
             let stats = crate::incremental::stats(&config.cache_dir.join("incremental"))
@@ -207,6 +215,9 @@ pub(super) fn run(
         running_programs,
         dry_run,
     );
+    if let Ok(outcome) = &pruned {
+        history.classes.targets = sweep_history::Class::targets(outcome);
+    }
     let projected_target_bytes = match &pruned {
         Ok(outcome) => Some(outcome.remaining_bytes),
         Err(_) if retention.max_total_bytes.is_some() => target::stats(&config.target.root)
@@ -1045,6 +1056,10 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
     let mut history = sweep_history::Collection::start(config, sweep_history::Trigger::Automatic);
     let build_server = collect_build_server_first(config, retention, false);
     let pruned = prune_targets(config, retention, config.gc.max_bytes);
+    history.classes = sweep_history::Classes {
+        build_server: sweep_history::Class::build_server(config, build_server.as_ref()),
+        ..pruned.classes
+    };
     sweep.delta.freed_target_bytes = pruned.freed_bytes.saturating_add(
         build_server
             .as_ref()
@@ -1495,6 +1510,8 @@ pub(super) struct PruneReport {
     pub(super) freed_bytes: u64,
     /// The lines describing removed target directories and units.
     pub(super) removals: Vec<String>,
+    /// The targets, incremental state, and generated trees, for the history.
+    classes: sweep_history::Classes,
 }
 
 /// Collect managed targets as the other half of a due automatic sweep.
@@ -1520,6 +1537,10 @@ pub(super) fn prune_targets(
         false,
         &mut accounting_complete,
     );
+    let mut classes = sweep_history::Classes::default();
+    if accounting_complete {
+        classes.generated = sweep_history::Class::first(&generated);
+    }
     let incremental = crate::incremental::collect(
         &config.cache_dir.join("incremental"),
         incremental_limit.map(|share| share.saturating_sub(generated.remaining_bytes)),
@@ -1531,7 +1552,10 @@ pub(super) fn prune_targets(
         retention.incremental_max_bytes,
     );
     let (incremental_bytes, incremental_remaining) = match incremental {
-        Ok(outcome) => (outcome.removed_bytes, outcome.remaining_bytes),
+        Ok(outcome) => {
+            classes.incremental = sweep_history::Class::first(&outcome);
+            (outcome.removed_bytes, outcome.remaining_bytes)
+        }
         Err(error) => {
             log::warn!("learned incremental state was not collected: {error}");
             let remaining = crate::incremental::stats(&config.cache_dir.join("incremental"))
@@ -1576,11 +1600,13 @@ pub(super) fn prune_targets(
                 pruned.removed_stale_views,
                 pruned.remaining_views
             );
+            classes.targets = sweep_history::Class::targets(&pruned);
             PruneReport {
                 remaining_bytes: accounting_complete
                     .then_some(pruned.remaining_bytes.saturating_add(incremental_remaining)),
                 freed_bytes: pruned.freed_bytes().saturating_add(incremental_bytes),
                 removals: target_removals(&pruned, false),
+                classes,
             }
         }
         Err(error) => {
@@ -1589,6 +1615,7 @@ pub(super) fn prune_targets(
                 remaining_bytes: None,
                 freed_bytes: incremental_bytes,
                 removals: Vec::new(),
+                classes,
             }
         }
     };
@@ -2027,8 +2054,21 @@ impl LowDiskCollection {
 
     /// Count this loop in the history, after the collections before it.
     fn add_to(&self, history: &mut sweep_history::Collection) {
+        let classes = &mut history.classes;
+        if let Some(outcome) = &self.build_server {
+            classes.build_server.add(outcome);
+        }
+        if let Some(outcome) = &self.incremental {
+            classes.incremental.add(outcome);
+        }
+        if let Some(outcome) = &self.generated {
+            classes.generated.add(outcome);
+        }
+        if let Some(outcome) = &self.targets {
+            classes.targets.add(outcome);
+        }
         if let Some(outcome) = &self.store {
-            history.classes.action_store.add(outcome);
+            classes.action_store.add(outcome);
         }
     }
 

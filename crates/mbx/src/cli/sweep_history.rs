@@ -5,9 +5,10 @@
 //! smaller: what each collection removed, and which limit made it do so.
 
 use super::gc::FreeSpace;
+use crate::build_server::inputs as build_server;
 use crate::config::{Config, RetentionSettings};
 use crate::rotating_log::{MAX_BYTES, RotatingLog};
-use crate::store;
+use crate::{incremental, out_dir, store, target};
 use eyre::Result;
 use serde::Serialize;
 use std::path::Path;
@@ -75,7 +76,8 @@ impl Settings {
 pub(super) struct Pass {
     removed_count: u64,
     removed_bytes: u64,
-    remaining_bytes: u64,
+    /// `None` when the pass could not see all of the class.
+    remaining_bytes: Option<u64>,
 }
 
 impl From<&store::GcOutcome> for Pass {
@@ -85,7 +87,54 @@ impl From<&store::GcOutcome> for Pass {
                 .removed_objects
                 .saturating_add(outcome.removed_action_results),
             removed_bytes: outcome.removed_bytes,
-            remaining_bytes: outcome.remaining_bytes,
+            remaining_bytes: Some(outcome.remaining_bytes),
+        }
+    }
+}
+
+/// Whole target directories, and unused units of those that stay.
+impl From<&target::CollectionOutcome> for Pass {
+    fn from(outcome: &target::CollectionOutcome) -> Self {
+        Self {
+            removed_count: outcome.removed_views.saturating_add(outcome.removed_units),
+            removed_bytes: outcome.freed_bytes(),
+            remaining_bytes: Some(outcome.remaining_bytes),
+        }
+    }
+}
+
+/// Whole units, and finished sessions of the units that stay.
+impl From<&incremental::PruneOutcome> for Pass {
+    fn from(outcome: &incremental::PruneOutcome) -> Self {
+        Self {
+            removed_count: outcome
+                .removed_units
+                .saturating_add(outcome.removed_sessions),
+            removed_bytes: outcome.removed_bytes,
+            remaining_bytes: Some(outcome.remaining_bytes),
+        }
+    }
+}
+
+impl From<&out_dir::PruneOutcome> for Pass {
+    fn from(outcome: &out_dir::PruneOutcome) -> Self {
+        Self {
+            removed_count: outcome.removed_directories,
+            removed_bytes: outcome.removed_bytes,
+            remaining_bytes: Some(outcome.remaining_bytes),
+        }
+    }
+}
+
+/// Inputs of other machines, and abandoned sandboxes.
+impl From<&build_server::PruneOutcome> for Pass {
+    fn from(outcome: &build_server::PruneOutcome) -> Self {
+        Self {
+            removed_count: outcome
+                .removed_inputs
+                .saturating_add(outcome.removed_sandboxes),
+            removed_bytes: outcome.removed_bytes,
+            remaining_bytes: (outcome.unlisted == 0).then_some(outcome.remaining_bytes),
         }
     }
 }
@@ -102,11 +151,46 @@ pub(super) struct Class {
 }
 
 impl Class {
+    /// The first pass over a class that it measured only after it: what it
+    /// left and what it removed were there before.
+    pub(super) fn first(pass: impl Into<Pass>) -> Self {
+        let pass = pass.into();
+        Self {
+            before_bytes: pass
+                .remaining_bytes
+                .map(|remaining| remaining.saturating_add(pass.removed_bytes)),
+            after_bytes: pass.remaining_bytes,
+            removed_count: pass.removed_count,
+            removed_bytes: pass.removed_bytes,
+        }
+    }
+
+    /// The first pass over the managed targets, which measured them before it.
+    pub(super) fn targets(outcome: &target::CollectionOutcome) -> Self {
+        Self {
+            before_bytes: Some(outcome.bytes_before),
+            ..Self::first(outcome)
+        }
+    }
+
+    /// The first pass over the inputs of a build server. A machine that never
+    /// was one has none, and no pass.
+    pub(super) fn build_server(
+        config: &Config,
+        outcome: Option<&build_server::PruneOutcome>,
+    ) -> Self {
+        match outcome {
+            Some(outcome) => Self::first(outcome),
+            None if build_server::state_dir(&config.cache_dir).is_dir() => Self::default(),
+            None => Self::first(&build_server::PruneOutcome::default()),
+        }
+    }
+
     /// Count a pass over the class, after those already counted.
     pub(super) fn add(&mut self, pass: impl Into<Pass>) {
         let pass = pass.into();
         self.count(pass.removed_count, pass.removed_bytes);
-        self.after_bytes = Some(pass.remaining_bytes);
+        self.after_bytes = pass.remaining_bytes;
     }
 
     fn count(&mut self, removed: u64, bytes: u64) {
@@ -118,6 +202,10 @@ impl Class {
 #[derive(Debug, Default, Serialize)]
 pub(super) struct Classes {
     pub(super) action_store: Class,
+    pub(super) targets: Class,
+    pub(super) incremental: Class,
+    pub(super) generated: Class,
+    pub(super) build_server: Class,
 }
 
 /// The size that the collection held the action store to.
