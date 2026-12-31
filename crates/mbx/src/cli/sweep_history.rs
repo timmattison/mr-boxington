@@ -214,6 +214,30 @@ pub(super) struct Classes {
     pub(super) build_server: Class,
 }
 
+/// The objects of test binaries and executables that the store gave up before
+/// all others, because `cache_executables` is off.
+#[derive(Debug, Default, Serialize)]
+pub(super) struct ExecutablesFirst {
+    removed_count: u64,
+    removed_bytes: u64,
+}
+
+impl ExecutablesFirst {
+    /// Count a pass over the store.
+    pub(super) fn add(&mut self, detail: &store::CollectionDetail) {
+        self.count(detail.evicted_first_objects, detail.evicted_first_bytes);
+    }
+
+    pub(super) fn add_all(&mut self, other: &Self) {
+        self.count(other.removed_count, other.removed_bytes);
+    }
+
+    fn count(&mut self, removed: u64, bytes: u64) {
+        self.removed_count = self.removed_count.saturating_add(removed);
+        self.removed_bytes = self.removed_bytes.saturating_add(bytes);
+    }
+}
+
 /// The size that the collection held the action store to.
 #[derive(Debug, Default, Serialize)]
 pub(super) struct StoreBudget {
@@ -292,6 +316,7 @@ struct Line<'a> {
     store_budget: &'a StoreBudget,
     short_disks: Vec<ShortDisk>,
     classes: &'a Classes,
+    executables_first: &'a ExecutablesFirst,
     free_space: Vec<DiskFreeSpace>,
 }
 
@@ -303,6 +328,7 @@ pub(super) struct Collection {
     pub(super) store_budget: StoreBudget,
     pub(super) short_disks: ShortDisks,
     pub(super) classes: Classes,
+    pub(super) executables_first: ExecutablesFirst,
 }
 
 impl Collection {
@@ -315,6 +341,7 @@ impl Collection {
             store_budget: StoreBudget::default(),
             short_disks: ShortDisks::default(),
             classes: Classes::default(),
+            executables_first: ExecutablesFirst::default(),
         }
     }
 
@@ -345,6 +372,7 @@ impl Collection {
                 .saturating_add(action_store.removed_bytes),
         );
         action_store.add(outcome);
+        self.executables_first.add(detail);
     }
 
     /// Append the line of this collection. The caller holds the collector
@@ -370,6 +398,7 @@ impl Collection {
             store_budget: &self.store_budget,
             short_disks: self.short_disks.iter().map(ShortDisk::from).collect(),
             classes: &self.classes,
+            executables_first: &self.executables_first,
             free_space: self.free_space(config),
         })?;
         line.push(b'\n');

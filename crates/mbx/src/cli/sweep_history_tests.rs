@@ -555,3 +555,57 @@ fn a_line_gives_the_executables_that_went_first() {
         }
     }
 }
+
+const LIMIT: u64 = 8 * 1024 * 1024;
+
+#[test]
+fn a_full_history_makes_room_for_the_next_line() {
+    for automatic in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let config = swept_config(directory.path());
+        let store = config.store_dir();
+        let [current, previous] = ["sweep-history.jsonl", "sweep-history.jsonl.1"]
+            .map(|name| store.join("gc/v1").join(name));
+        std::fs::create_dir_all(current.parent().unwrap()).unwrap();
+        std::fs::File::create(&current)
+            .unwrap()
+            .set_len(LIMIT + 1)
+            .unwrap();
+        std::fs::write(&previous, "an older generation\n").unwrap();
+
+        collect(&config, &RetentionSettings::default(), automatic);
+
+        let [current, previous] = [&current, &previous].map(|path| path.metadata().unwrap().len());
+        assert_eq!(previous, LIMIT + 1, "it replaces the older generation");
+        assert_eq!(history(&store).len(), 1, "automatic={automatic}");
+        assert!(current + previous < 2 * LIMIT, "{current} and {previous}");
+    }
+}
+
+/// The disk that makes a collection necessary can also be too full for the
+/// line about it.
+#[test]
+fn a_history_that_cannot_be_opened_changes_nothing_else() {
+    for automatic in [false, true] {
+        let left = [false, true].map(|broken| {
+            let directory = tempfile::tempdir().unwrap();
+            let mut config = swept_config(directory.path());
+            config.gc.max_bytes = 100;
+            let store = config.store_dir();
+            store_objects(&store, &[90, 60, 30]);
+            let path = store.join("gc/v1/sweep-history.jsonl");
+            if broken {
+                // A directory in its place fails the open on every platform.
+                std::fs::create_dir_all(&path).unwrap();
+            }
+
+            // Each of the two fails this test when its collection fails.
+            collect(&config, &RetentionSettings::default(), automatic);
+
+            assert_eq!(path.is_file(), !broken);
+            bytes_on_disk(&store)
+        });
+        assert!(left[0] <= 100, "automatic={automatic}: {left:?}");
+        assert_eq!(left[0], left[1], "automatic={automatic}");
+    }
+}
