@@ -1,5 +1,5 @@
 use crate::{CacheDigest, RemoteActionResult, canonical_json};
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -56,7 +56,7 @@ impl SpaceReserve {
         if available.saturating_sub(size) >= self.bytes {
             return Ok(());
         }
-        Err(eyre::Report::new(StoreSpaceRefused {
+        Err(jdx_err::Report::new(StoreSpaceRefused {
             directory: store.to_path_buf(),
             available,
             size,
@@ -340,7 +340,7 @@ impl LocalCas {
             Ok(()) => Ok(destination),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => self
                 .find(digest)?
-                .ok_or_else(|| eyre::eyre!("concurrent CAS write did not publish a valid blob")),
+                .ok_or_else(|| jdx_err::err!("concurrent CAS write did not publish a valid blob")),
             Err(_) => self.store_file_inner(digest, source, false),
         }
     }
@@ -490,7 +490,7 @@ impl LocalCas {
             // and gets its mode back when `sealed` drops.
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => self
                 .find(digest)?
-                .ok_or_else(|| eyre::eyre!("concurrent CAS write did not publish a valid blob")),
+                .ok_or_else(|| jdx_err::err!("concurrent CAS write did not publish a valid blob")),
             Err(error) => Err(error.error.into()),
         }
     }
@@ -526,7 +526,7 @@ impl LocalCas {
             Ok(_) => Ok(destination),
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => self
                 .find(digest)?
-                .ok_or_else(|| eyre::eyre!("concurrent CAS write did not publish a valid blob")),
+                .ok_or_else(|| jdx_err::err!("concurrent CAS write did not publish a valid blob")),
             Err(error) => Err(error.error.into()),
         }
     }
@@ -920,6 +920,23 @@ impl LocalActionCache {
     /// Nothing is verified. An object that is missing or does not parse names
     /// nothing further, so the walk yields what it can reach.
     pub(crate) fn named_objects(&self, result: &RemoteActionResult) -> Vec<CacheDigest> {
+        self.walk_named_objects(result).0
+    }
+
+    /// Every store object `result` names, or nothing when its metadata or one
+    /// of its directories cannot be read here, which may name more.
+    pub(crate) fn all_named_objects(
+        &self,
+        result: &RemoteActionResult,
+    ) -> Option<Vec<CacheDigest>> {
+        let (objects, complete) = self.walk_named_objects(result);
+        complete.then_some(objects)
+    }
+
+    /// The objects a walk of `result` reaches, and whether it read everything
+    /// that could name another.
+    fn walk_named_objects(&self, result: &RemoteActionResult) -> (Vec<CacheDigest>, bool) {
+        let mut complete = true;
         let read = |digest: &CacheDigest| {
             self.cas
                 .path_for(digest)
@@ -937,6 +954,8 @@ impl LocalActionCache {
             {
                 objects.push(captured.stdout);
                 objects.push(captured.stderr);
+            } else {
+                complete = false;
             }
         }
         let mut seen = std::collections::BTreeSet::new();
@@ -949,12 +968,13 @@ impl LocalActionCache {
             let Some(directory) = read(&digest)
                 .and_then(|bytes| serde_json::from_slice::<crate::CacheDirectory>(&bytes).ok())
             else {
+                complete = false;
                 continue;
             };
             objects.extend(directory.files.into_iter().map(|file| file.digest));
             pending.extend(directory.directories.into_iter().map(|child| child.digest));
         }
-        objects
+        (objects, complete)
     }
 
     /// Atomically publish an action result after validating all referenced objects.

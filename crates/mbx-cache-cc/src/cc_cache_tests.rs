@@ -16,6 +16,10 @@ fn bypass_kinds_are_stable_and_field_independent() {
             "unknown-flag",
         ),
         (CcBypassReason::MissingValue("-o".into()), "missing-value"),
+        (
+            CcBypassReason::SysrootRelativeDirectory("=/include".into()),
+            "sysroot-relative-directory",
+        ),
         (CcBypassReason::CompilerQuery, "compiler-query"),
         (CcBypassReason::NotACompile, "not-a-compile"),
         (
@@ -417,6 +421,41 @@ fn no_input_assembler_options_stay_admitted_key_material() {
     let arguments = argv(&[flag, "-c", "-o", "a.o", "a.c"]);
     let invocation = CcInvocation::parse(&arguments).expect("option should be admitted");
     assert!(invocation.arguments.contains(&Argument::Plain(flag.into())));
+}
+
+#[test]
+fn openh264_cc_rs_flags_stay_admitted_key_material() {
+    // cc-rs passes the space inside a single argument, even on Linux.
+    let flag = "-undefined dynamic_lookup";
+    let arguments = argv(&[
+        "-O0",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-fPIC",
+        "-g",
+        "-gdwarf-4",
+        "-fno-omit-frame-pointer",
+        "-Wall",
+        "-Wextra",
+        "-fno-strict-aliasing",
+        "-fno-common",
+        flag,
+        "-fstack-protector-all",
+        "-o",
+        "a.o",
+        "-c",
+        "a.cpp",
+    ]);
+    let invocation = CcInvocation::parse(&arguments).unwrap();
+    assert!(invocation.arguments.contains(&Argument::Plain(flag.into())));
+
+    for other in ["-undefined", "-undefined other", "-fembed-bitcode"] {
+        let args = argv(&[other, "-c", "-o", "a.o", "a.cpp"]);
+        assert_eq!(
+            CcInvocation::parse(&args).unwrap_err().kind(),
+            "unknown-flag"
+        );
+    }
 }
 
 #[test]
@@ -1620,7 +1659,8 @@ fn predictions_round_trip_through_normalized_names() {
     assert!(
         prediction
             .inputs
-            .contains(&"${workspace}/src/a.c".to_string())
+            .iter()
+            .any(|i| i == "${workspace}/src/a.c")
     );
     assert!(
         prediction
@@ -2961,4 +3001,103 @@ fn configuration_files_obey_the_refusals_of_the_command_line() {
     ] {
         check(options).unwrap_or_else(|error| panic!("{options:?}: {error}"));
     }
+}
+
+/// The driver looks for these beneath a sysroot, so their names say nothing
+/// about where a header that shadows another would appear.
+#[test]
+fn include_directories_relative_to_the_sysroot_are_reported() {
+    let relative_in = |family, environment: &BTreeMap<String, Option<String>>, options: &[&str]| {
+        let arguments = options
+            .iter()
+            .chain(&["-c", "src/a.c", "-o", "a.o"])
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        CcInvocation::parse(&arguments)
+            .unwrap()
+            .sysroot_relative_dir(family, environment)
+    };
+    let relative = |options: &[&str]| {
+        let found = relative_in(CcCompilerFamily::Gcc, &BTreeMap::new(), options);
+        // Only GCC gives `$SYSROOT` a meaning.
+        let literal = options.iter().any(|option| option.contains("$SYSROOT"));
+        for family in [CcCompilerFamily::Clang, CcCompilerFamily::AppleClang] {
+            assert_eq!(
+                relative_in(family, &BTreeMap::new(), options),
+                found.clone().filter(|_| !literal),
+                "{family:?} {options:?}"
+            );
+        }
+        found
+    };
+
+    for directory in ["=/include", "=include", "$SYSROOT/include"] {
+        let expected = Some(PathBuf::from(directory));
+        assert_eq!(relative(&[&format!("-I{directory}")]), expected);
+        for flag in ["-I", "-isystem", "-iquote", "-idirafter"] {
+            assert_eq!(relative(&["-Ib", flag, directory]), expected, "{flag}");
+        }
+    }
+    assert_eq!(relative(&["-Ia=b", "-I./=/a", "-isysroot", "/sdk"]), None);
+    // A file is never looked for there.
+    assert_eq!(relative(&["-include", "=/a.h"]), None);
+
+    let listed = std::env::join_paths(["late", "=/a"]).unwrap();
+    let listed = Some(listed.into_string().unwrap());
+    // GCC takes the variable's entries literally.
+    for (family, name, expected) in [
+        (CcCompilerFamily::Clang, "CPATH", Some("=/a")),
+        (CcCompilerFamily::AppleClang, "CPATH", Some("=/a")),
+        (CcCompilerFamily::Gcc, "CPATH", None),
+        (CcCompilerFamily::Clang, "C_INCLUDE_PATH", None),
+    ] {
+        let environment = BTreeMap::from([(name.to_string(), listed.clone())]);
+        assert_eq!(
+            relative_in(family, &environment, &[]),
+            expected.map(PathBuf::from),
+            "{family:?} {name}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let environment = BTreeMap::from([("CPATH".to_string(), listed)]);
+        let found = relative_in(CcCompilerFamily::Msvc, &environment, &["-I=/a"]);
+        assert_eq!(found, None);
+    }
+}
+
+#[test]
+fn fp_contract_flag_is_admitted_and_distinguishes_modes_in_key() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("src.c");
+    std::fs::write(
+        &source,
+        "double fma_test(double a, double b, double c) { return a * b + c; }\n",
+    )
+    .unwrap();
+    let digest = CacheDigest::blake3_file(&source).unwrap();
+    let modes = [
+        None,
+        Some("off"),
+        Some("on"),
+        Some("fast"),
+        Some("fast-honor-pragmas"),
+    ];
+    let mut keys = BTreeSet::new();
+    for mode in modes {
+        let mut arguments = argv(&["-c", "src.c", "-o", "out.o"]);
+        if let Some(mode) = mode {
+            arguments.push(format!("-ffp-contract={mode}").into());
+        }
+        let invocation = CcInvocation::parse(&arguments)
+            .unwrap_or_else(|err| panic!("mode {mode:?} should be admitted: {err}"));
+        let mut context = context(root.path(), &root.path().join("target"));
+        context.inputs.push(CcActionInput {
+            path: source.clone(),
+            digest: digest.clone(),
+        });
+        let key = invocation.action(context).unwrap().digest.hash;
+        assert!(keys.insert(key), "duplicate cache key for mode {mode:?}");
+    }
+    assert_eq!(keys.len(), modes.len());
 }

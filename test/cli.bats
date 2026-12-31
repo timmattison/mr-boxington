@@ -238,6 +238,22 @@ global_config_file() {
   assert_output ""
 }
 
+@test "global TOML errors locate the mistake without printing the token" {
+  local config
+  config="$(global_config_file)"
+  mkdir -p "$(dirname "$config")"
+  printf '[remote]\ntoken = dummySecret123\n' >"$config"
+
+  for command in "build" "doctor" "doctor --json" "settings ls" "settings set savings off"; do
+    read -r -a args <<<"$command"
+    run "$MBX_BIN" "${args[@]}"
+    assert_failure
+    assert_output --partial "config.toml"
+    assert_output --partial "line 2, column 9"
+    refute_output --partial "dummySecret123"
+  done
+}
+
 @test "settings set leaves the file alone when the value does not load" {
   config="$(global_config_file)"
 
@@ -263,7 +279,8 @@ global_config_file() {
   for selector in __invalid__ mold mold@latest; do
     run "$MBX_BIN" settings set linker.default "$selector"
     assert_failure
-    assert_output --partial "was not changed: invalid linker.default"
+    assert_output --partial "was not changed"
+    assert_output --partial "invalid linker.default"
   done
   run cat "$config"
   assert_output 'savings = "plain"'
@@ -541,6 +558,11 @@ global_config_file() {
 
 @test "the first build explains what mbx set up, once" {
   export CI=false GITHUB_ACTIONS=false
+  # The explanation is about the automatic collection, so that has to be on. The
+  # stamp says that one ran just now, so that no build here starts another.
+  export MBX_GC_AUTO=1
+  mkdir -p "$MBX_CACHE_DIR/actions/gc/v1"
+  touch "$MBX_CACHE_DIR/actions/gc/v1/last-sweep"
   local project="$BATS_TEST_TMPDIR/first-run"
   mkdir -p "$project/src"
   cat >"$project/Cargo.toml" <<'EOF'

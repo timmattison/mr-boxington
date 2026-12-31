@@ -505,6 +505,7 @@ pub(super) fn managed_target_config(root: &Path) -> Config {
         share_out_dir: false,
         restore_hardlink: true,
         build_servers: Vec::new(),
+        elsewhere: Default::default(),
         store_hardlink: None,
         share_workspace_root: false,
         build_script_execution: false,
@@ -599,7 +600,7 @@ fn a_failed_adoption_warns_only_when_this_build_moved_or_kept_the_outputs() {
         build_dir: None,
         target_dir_requested: false,
     };
-    let refused = || eyre::eyre!("refused");
+    let refused = || jdx_err::err!("refused");
 
     // Another build has moved the directory and not yet linked it.
     assert_eq!(
@@ -1280,6 +1281,29 @@ fn a_compiler_named_in_cargo_configuration_is_left_to_cargo() {
     )
     .unwrap();
     assert!(build_rustc_configured(
+        directory.path(),
+        &arguments(&["build"])
+    ));
+    std::fs::rename(
+        directory.path().join(".cargo/config.toml"),
+        directory.path().join(".cargo/compiler.toml"),
+    )
+    .unwrap();
+    std::fs::write(
+        directory.path().join(".cargo/config.toml"),
+        "include = [\"compiler.toml\"]\n",
+    )
+    .unwrap();
+    assert!(build_rustc_configured(
+        directory.path(),
+        &arguments(&["build"])
+    ));
+    std::fs::write(
+        directory.path().join(".cargo/compiler.toml"),
+        "[build]\njobs = 2\n",
+    )
+    .unwrap();
+    assert!(!build_rustc_configured(
         directory.path(),
         &arguments(&["build"])
     ));

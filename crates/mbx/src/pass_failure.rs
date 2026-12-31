@@ -26,9 +26,9 @@ impl Drop for Failing {
 }
 
 /// The error of a finished collection of `class`, when a test asked for one.
-pub(crate) fn check(class: &str) -> eyre::Result<()> {
+pub(crate) fn check(class: &str) -> jdx_err::Result<()> {
     if FAILING.get() == Some(class) {
-        eyre::bail!("a collection of {class} failed after its removals");
+        jdx_err::bail!("a collection of {class} failed after its removals");
     }
     Ok(())
 }

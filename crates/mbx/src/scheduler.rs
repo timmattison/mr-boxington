@@ -51,7 +51,7 @@ mod decisions;
 mod memory;
 
 use crate::config::{Config, SchedulerPriority};
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use log::debug;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -598,10 +598,10 @@ impl Permit {
     pub(crate) fn charge_cpu(&self, cpu: u64) -> Result<()> {
         let granted = self
             .granted_cpu
-            .ok_or_else(|| eyre::eyre!("only an admitted permit can be charged"))?;
+            .ok_or_else(|| jdx_err::err!("only an admitted permit can be charged"))?;
         let cpu = cpu.min(granted.max(1));
         let (charge, staged) = charge_paths(&self.path)
-            .ok_or_else(|| eyre::eyre!("{} is not in a pool", self.path.display()))?;
+            .ok_or_else(|| jdx_err::err!("{} is not in a pool", self.path.display()))?;
         if cpu == granted.max(1) {
             // No charge is the full grant.
             return match std::fs::remove_file(&charge) {
@@ -778,6 +778,9 @@ struct AdmissionState {
     /// refused with `kept_free` set so that it can be offered elsewhere first.
     keep_room: bool,
     kept_free: bool,
+    /// Whether this is a reservation, which does not wait at the
+    /// available-memory gate for memory no compilation can return.
+    reservation: bool,
     /// See [`Demand::unmeasured_program`].
     unmeasured_program: Option<String>,
     /// The history as of an attempt to admit that program.
@@ -796,6 +799,7 @@ impl AdmissionState {
             outlook: None,
             keep_room: false,
             kept_free: false,
+            reservation: false,
             unmeasured_program: None,
             current_history: None,
         }
@@ -1219,6 +1223,17 @@ struct WaitSnapshot {
     active: usize,
     charged: Resources,
     budget: Resources,
+    available: Option<u64>,
+    recovering: bool,
+}
+
+fn wait_request(cores: u64, bytes: u64) -> String {
+    let unit = if cores == 1 { "core" } else { "cores" };
+    format!("{cores} {unit} and {}", wait_memory(bytes))
+}
+
+fn wait_memory(bytes: u64) -> String {
+    bytesize::ByteSize::b(bytes).display().iec().to_string()
 }
 
 impl WaitSnapshot {
@@ -1229,12 +1244,28 @@ impl WaitSnapshot {
             ),
             None => format!(
                 "not queued; waiting for {}",
-                gate.unwrap_or("scheduler admission")
+                match gate {
+                    Some("pressure") if self.recovering => "memory pressure recovery",
+                    Some("pressure") => "memory pressure to ease",
+                    _ => gate.unwrap_or("scheduler admission"),
+                }
             ),
         };
+        let memory = if self.budget.memory_bytes == 0 {
+            "no pool memory limit".into()
+        } else {
+            format!(
+                "{} of {} pool memory",
+                wait_memory(self.charged.memory_bytes),
+                wait_memory(self.budget.memory_bytes)
+            )
+        };
+        let available = self.available.map_or_else(String::new, |bytes| {
+            format!("; {} available at last sample", wait_memory(bytes))
+        });
         format!(
-            "{queue}; {} active permits, charged {} of {} pool cores and {} memory bytes",
-            self.active, self.charged.cpu, self.budget.cpu, self.charged.memory_bytes
+            "{queue}; {} active permits, charged {} of {} pool cores, {memory}{available}",
+            self.active, self.charged.cpu, self.budget.cpu
         )
     }
 }
@@ -1507,11 +1538,48 @@ fn holds_short_memory(
     short: Option<&[String]>,
     contains: CgroupContains,
 ) -> bool {
-    live.iter().any(|lease| match (short, &lease.cgroups) {
+    live.iter()
+        .any(|lease| uses_short_memory(pool, lease, short, contains))
+}
+
+/// Whether `lease`'s finishing would return memory that `short` says is short.
+fn uses_short_memory(
+    pool: &Path,
+    lease: &Lease,
+    short: Option<&[String]>,
+    contains: CgroupContains,
+) -> bool {
+    match (short, &lease.cgroups) {
         (Some(scopes), Some(cgroups)) => scopes
             .iter()
             .any(|scope| contains(pool, scope, cgroups, lease.written)),
         _ => true,
+    }
+}
+
+/// Whether some limit would still leave less than `needed` bytes after every
+/// lease it covers returned its memory, so that waiting cannot help.
+/// Reservations count: one that ends returns its memory too.
+/// Each limit is judged on its own: a compilation outside a cgroup returns
+/// nothing to it.
+fn beyond_reach(
+    pool: &Path,
+    live: &[Lease],
+    available: &crate::util::Available,
+    needed: u64,
+    contains: CgroupContains,
+) -> bool {
+    available.limits.iter().any(|limit| {
+        let scope = limit.cgroup.as_ref().map(std::slice::from_ref);
+        live.iter()
+            .filter(|lease| uses_short_memory(pool, lease, scope, contains))
+            .map(|lease| match lease.resources().memory_bytes {
+                // Reserved by cores alone, so what it uses is unknown.
+                0 => lease.weight.saturating_mul(lease.bytes_per_permit),
+                bytes => bytes,
+            })
+            .fold(limit.bytes, u64::saturating_add)
+            < needed
     })
 }
 
@@ -2158,7 +2226,7 @@ impl Flight {
             attempt: Some(self.attempt.clone()),
         };
         let written = serde_json::to_vec(&record)
-            .map_err(eyre::Report::from)
+            .map_err(jdx_err::Report::from)
             .and_then(|bytes| crate::util::write_advisory(&record_path(&self.path), &bytes));
         if let Err(error) = written {
             debug!("a flight prediction was not left behind: {error:#}");
@@ -2430,7 +2498,7 @@ fn flight_at_inner(
                     "stopped waiting after {:.1} minutes for another build compiling {label} with the same arguments; this build is compiling it itself",
                     elapsed.as_secs_f64() / 60.0
                 ));
-                eyre::bail!("flight {adapter}-{invocation} wait limit reached");
+                jdx_err::bail!("flight {adapter}-{invocation} wait limit reached");
             }
             if lock.try_lock()? {
                 break;
@@ -2617,6 +2685,9 @@ pub(crate) struct Pool {
     bytes_per_permit: u64,
     events: bool,
     priority: SchedulerPriority,
+    /// The most to guess an unmeasured nextest test uses, inside a run's
+    /// reservation; see `guessing_tests_at`.
+    test_guess: Option<u64>,
     /// Probe for currently available memory, injectable for tests.
     available_memory: fn() -> Option<crate::util::Available>,
     pressure: bool,
@@ -2634,6 +2705,31 @@ pub(crate) struct Pool {
     clock: fn() -> u64,
     /// Source of the counter in lease names, injectable for tests.
     lease_nonce: fn() -> u64,
+}
+
+impl RunSize {
+    /// Whether a reservation of `held` is too small for this run.
+    pub(crate) fn outgrows(&self, held: &RunSize) -> bool {
+        let total = |size: &RunSize| size.memory.map(|memory| memory.total);
+        self.cpus > held.cpus || total(self) > total(held)
+    }
+}
+
+/// What one nextest run reserves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RunSize {
+    pub(crate) cpus: u64,
+    /// `None` when memory is not scheduled.
+    pub(crate) memory: Option<RunMemory>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RunMemory {
+    pub(crate) total: u64,
+    /// What `total` allows each test, before any cap.
+    pub(crate) per_test: u64,
+    /// Whether any binary in the run has a recorded peak.
+    pub(crate) measured: bool,
 }
 
 /// The pool this process schedules against, or `None` when scheduling is off.
@@ -3118,7 +3214,7 @@ impl Pool {
         }
     }
 
-    fn new(
+    pub(crate) fn new(
         dir: PathBuf,
         capacity: u64,
         bytes_per_permit: u64,
@@ -3148,6 +3244,7 @@ impl Pool {
             bytes_per_permit,
             events: true,
             priority,
+            test_guess: None,
             available_memory: crate::util::memory_available,
             pressure: true,
             pressure_probe: crate::pressure::probe,
@@ -3444,7 +3541,7 @@ impl Pool {
                     |snapshot| snapshot.message(self.priority.as_str(), state.last_gate),
                 );
                 crate::session::report_shim_progress(&format!(
-                    "{} ({}) for compiler capacity for {}; requesting {} cores and {} memory bytes; {status}",
+                    "{} ({}) for compiler capacity for {}; requesting {}; {status}",
                     if last_notice.is_none() {
                         "waiting"
                     } else {
@@ -3452,8 +3549,7 @@ impl Pool {
                     },
                     wait_time(elapsed),
                     demand.name,
-                    resources.cpu,
-                    resources.memory_bytes,
+                    wait_request(resources.cpu, resources.memory_bytes),
                 ));
                 last_notice = Some(elapsed);
             }
@@ -3502,31 +3598,43 @@ impl Pool {
         let cpu_weight = cpus.unwrap_or(0);
         let memory_weight = match memory_bytes {
             Some(_) if self.bytes_per_permit == 0 => {
-                eyre::bail!("--memory needs scheduler.memory to be configured")
+                jdx_err::bail!("--memory needs scheduler.memory to be configured")
             }
             Some(memory) => memory.div_ceil(self.bytes_per_permit),
             None => 0,
         };
         let weight = cpu_weight.max(memory_weight);
         if weight == 0 {
-            eyre::bail!("reserve needs --cpus, --memory, or both")
+            jdx_err::bail!("reserve needs --cpus, --memory, or both")
         }
         Ok(weight)
     }
 
-    /// The cores, and memory when it is scheduled, to reserve for a nextest
-    /// run that starts `threads` tests at once from `binary`. Each test is
-    /// sized by the busiest recorded test of the binary, or one core and two
-    /// memory shares when nothing is recorded, as an unmeasured test is
-    /// charged. Cap both axes at this process's local budget, so a container
+    /// What to reserve for a nextest run that starts `threads` tests at once
+    /// from `binaries`, whose order does not matter.
+    ///
+    /// Memory allows every thread the largest peak recorded in any of the
+    /// binaries. It is not rounded up to memory shares, which would charge a
+    /// suite of small tests for most of the machine. A binary without history
+    /// counts only when none has any: one with no tests in it is never
+    /// measured. Cores likewise allow every thread the most recorded in any
+    /// binary. Cap both axes at this process's local budget, so a container
     /// cannot reserve host resources that its tests cannot use.
-    pub(crate) fn nextest_run_reservation(&self, binary: &str, threads: u64) -> (u64, Option<u64>) {
-        let path = test_history_path(&self.dir.join(TEST_HISTORY_DIR), binary);
-        let history = lookup_test_history(&path, binary, "");
-        let recorded = (history.header.count > 0).then_some(history.header.maximum);
+    pub(crate) fn nextest_run_reservation(&self, binaries: &[String], threads: u64) -> RunSize {
+        let recorded: Vec<_> = binaries
+            .iter()
+            .map(|binary| {
+                let path = test_history_path(&self.dir.join(TEST_HISTORY_DIR), binary);
+                let header = lookup_test_history(&path, binary, "").header;
+                (header.count > 0).then_some(header.maximum)
+            })
+            .collect();
         let threads = threads.max(1);
         let cores = recorded
-            .and_then(|measurement| measurement.cores)
+            .iter()
+            .flatten()
+            .filter_map(|measurement| measurement.cores)
+            .max()
             .unwrap_or(1)
             .max(1);
         let cpus = threads
@@ -3534,22 +3642,35 @@ impl Pool {
             .min(self.capacity)
             .min(self.domain_capacity)
             .max(1);
+        let peak = recorded
+            .iter()
+            .flatten()
+            .filter_map(|measurement| measurement.peak)
+            .max();
         let memory = (self.bytes_per_permit > 0).then(|| {
-            let shares = recorded
-                .and_then(|measurement| measurement.peak)
-                .map_or(2, |peak| peak.div_ceil(self.bytes_per_permit).max(1));
+            let per_test = peak
+                .unwrap_or_else(|| UNMEASURED_TEST_WEIGHT.saturating_mul(self.bytes_per_permit));
             let ceiling = if self.memory_capacity > 0 {
                 self.memory_capacity
             } else {
                 self.capacity.saturating_mul(self.bytes_per_permit)
             }
             .min(self.domain_memory_capacity);
-            threads
-                .saturating_mul(shares)
-                .saturating_mul(self.bytes_per_permit)
-                .min(ceiling)
+            RunMemory {
+                total: threads.saturating_mul(per_test).min(ceiling),
+                per_test,
+                measured: peak.is_some(),
+            }
         });
-        (cpus, memory)
+        RunSize { cpus, memory }
+    }
+
+    /// Charge a test with no history of its own, or its binary's, at most
+    /// `bytes`: what its run's reservation allowed for each test. The usual
+    /// guess can exceed the whole of a reservation sized from measurements.
+    pub(crate) fn guessing_tests_at(mut self, bytes: Option<u64>) -> Pool {
+        self.test_guess = bytes;
+        self
     }
 
     /// A pool drawn from this process's own reservation of `cpus` cores and
@@ -3633,6 +3754,7 @@ impl Pool {
 
         let started = Instant::now();
         let mut state = AdmissionState::new(if self.events { (self.clock)() } else { 0 });
+        state.reservation = true;
         let mut pacing = Pacing::new();
         let mut stamped: Option<Instant> = None;
         let mut last_notice: Option<Duration> = None;
@@ -3662,15 +3784,14 @@ impl Pool {
                     |snapshot| snapshot.message(self.priority.as_str(), state.last_gate),
                 );
                 crate::session::report_shim_progress(&format!(
-                    "{} ({}) for a resource reservation; requesting {} cores and {} memory bytes; {status}",
+                    "{} ({}) for a resource reservation; requesting {}; {status}",
                     if last_notice.is_none() {
                         "waiting"
                     } else {
                         "still waiting"
                     },
                     wait_time(elapsed),
-                    cpus.unwrap_or(0),
-                    memory_bytes.unwrap_or(0),
+                    wait_request(cpus.unwrap_or(0), memory_bytes.unwrap_or(0)),
                 ));
                 last_notice = Some(elapsed);
             }
@@ -3739,8 +3860,9 @@ impl Pool {
                 };
             }
             let known_peak = measurement.and_then(|measurement| measurement.peak);
-            let predicted = known_peak
-                .unwrap_or_else(|| UNMEASURED_TEST_WEIGHT.saturating_mul(self.bytes_per_permit));
+            let guess = UNMEASURED_TEST_WEIGHT.saturating_mul(self.bytes_per_permit);
+            let guess = self.test_guess.map_or(guess, |most| most.min(guess));
+            let predicted = known_peak.unwrap_or(guess);
             let weight = predicted
                 .div_ceil(self.bytes_per_permit)
                 .max(cores)
@@ -3748,7 +3870,7 @@ impl Pool {
             return Plan {
                 resources: Resources {
                     cpu: cores,
-                    memory_bytes: if known_peak.is_some() {
+                    memory_bytes: if known_peak.is_some() || self.test_guess.is_some() {
                         predicted
                     } else {
                         predicted.max(weight.saturating_mul(self.bytes_per_permit))
@@ -3956,6 +4078,8 @@ impl Pool {
                 active: live.len(),
                 charged: scope_used(live.iter()),
                 budget: self.effective_budget(),
+                available: None,
+                recovering: false,
             });
         }
         let now = (self.clock)();
@@ -3972,7 +4096,7 @@ impl Pool {
         // error sends a compiler ahead unscheduled, and a deferred attempt
         // must not get past its gate that way.
         let waiting = std::fs::create_dir_all(&waiters)
-            .map_err(eyre::Report::from)
+            .map_err(jdx_err::Report::from)
             .and_then(|()| Queue::list(&waiters, ticket, whole_queue, Some(self), events));
         let mut request = self.waiting_record(resources, weight, demand, first_arrival_ms, ticket);
         // A waiter in another container cannot use this container's spare
@@ -4058,6 +4182,10 @@ impl Pool {
                 self.cgroup_contains,
             )
         {
+            if let Some(snapshot) = state.feedback.as_mut().filter(|_| state.feedback_due) {
+                snapshot.available = pressure.available_bytes();
+                snapshot.recovering = pressure.recovering();
+            }
             self.gated(state, "pressure", events, || request.clone());
             return Ok(None);
         }
@@ -4084,7 +4212,12 @@ impl Pool {
                 available.short_of(needed).as_deref(),
                 self.cgroup_contains,
             )
+            && !(state.reservation
+                && beyond_reach(&self.dir, &live, &available, needed, self.cgroup_contains))
         {
+            if let Some(snapshot) = state.feedback.as_mut().filter(|_| state.feedback_due) {
+                snapshot.available = Some(available.bytes);
+            }
             self.gated(state, "available-memory", events, || request.clone());
             return Ok(None);
         }
@@ -4167,7 +4300,7 @@ impl Pool {
                 let ticket = waiting
                     .newest
                     .checked_add(1)
-                    .ok_or_else(|| eyre::eyre!("scheduler queue exhausted"))?;
+                    .ok_or_else(|| jdx_err::err!("scheduler queue exhausted"))?;
                 let record = Waiting { ticket, ..request };
                 let serialized_record = serde_json::to_vec(&record)?;
                 state.queued = Some(QueueEntry {
@@ -4353,7 +4486,7 @@ impl Pool {
                     drop(file);
                     let mut lock = fslock::LockFile::open(&path)?;
                     if !lock.try_lock()? {
-                        eyre::bail!("a freshly created lease was already locked");
+                        jdx_err::bail!("a freshly created lease was already locked");
                     }
                     return Ok(Permit {
                         lock: Some(lock),
@@ -4592,7 +4725,7 @@ impl Pool {
 
     /// Raise a nextest test's memory or CPU history without changing suite
     /// records in the shared ledger.
-    fn record_test_history(
+    pub(crate) fn record_test_history(
         &self,
         binary: &str,
         test: &str,
@@ -5948,7 +6081,7 @@ fn probe_waiter(
             let _ = std::fs::remove_file(path);
             #[cfg(test)]
             if FAIL_AFTER_RECLAIM.with(std::cell::Cell::get) {
-                eyre::bail!("a waiter scan failed after reclaiming a wait");
+                jdx_err::bail!("a waiter scan failed after reclaiming a wait");
             }
             return Ok(None);
         }
@@ -6202,7 +6335,7 @@ impl Queue {
                 Some(record) => {
                     // The order requests are read in comes from their names,
                     // and the rules need it to be the order of their tickets.
-                    eyre::ensure!(
+                    jdx_err::ensure!(
                         record.ticket == slot.ticket,
                         "queue record {} holds ticket {}",
                         path.display(),

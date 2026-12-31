@@ -231,6 +231,14 @@ fn full_total(text: &str) -> Option<u64> {
 }
 
 impl State {
+    pub(crate) fn available_bytes(&self) -> Option<u64> {
+        self.reading.available
+    }
+
+    pub(crate) fn recovering(&self) -> bool {
+        self.healthy_since.is_some() || self.recovered_ms.is_some()
+    }
+
     /// Where memory is short, as `util::short_scopes` reports it.
     ///
     /// Pressure can come from any figure: a cgroup's headroom, the host's, or
@@ -383,7 +391,7 @@ impl State {
 ///
 /// Every process sampling into `path` must read the same memory domain; see
 /// `domain`.
-pub(crate) fn sample(path: &Path, now: u64, probe: fn() -> Reading) -> eyre::Result<State> {
+pub(crate) fn sample(path: &Path, now: u64, probe: fn() -> Reading) -> jdx_err::Result<State> {
     let mut state: State = std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -415,7 +423,7 @@ pub(crate) fn sample(path: &Path, now: u64, probe: fn() -> Reading) -> eyre::Res
     saved.map(|()| state)
 }
 
-pub(crate) fn save(path: &Path, state: &State) -> eyre::Result<()> {
+pub(crate) fn save(path: &Path, state: &State) -> jdx_err::Result<()> {
     crate::util::write_advisory(path, &serde_json::to_vec(state)?)
 }
 

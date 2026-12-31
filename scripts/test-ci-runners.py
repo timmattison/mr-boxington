@@ -31,12 +31,17 @@ HOSTED = {LINUX: "ubuntu-latest", MACOS: "macos-latest"}
 NAMESPACE_JOBS = {
     "lint": LINUX,
     "linux": LINUX,
+    "linux-old-glibc": LINUX,
     f"test (macos-latest, {MACOS})": MACOS,
     f"test (ubuntu-latest, {LINUX}, x86_64-unknown-linux-musl)": LINUX,
     "compatibility": LINUX,
     "nightly": LINUX,
     "final": LINUX,
 }
+
+# The Namespace jobs that mount no Rust cache. `final` only reads the results of
+# the other jobs, and `linux-old-glibc` builds in the container of cross.
+UNCACHED_JOBS = {"final", "linux-old-glibc"}
 
 
 def arbitre(*args: str) -> object:
@@ -118,7 +123,7 @@ class CiRunnersTest(unittest.TestCase):
         self.assertEqual(self.runners(FORK), expected)
 
     def test_upstream_mounts_the_namespace_cache_in_each_job_that_builds(self) -> None:
-        self.assertEqual(self.cached(UPSTREAM), NAMESPACE_JOBS.keys() - {"final"})
+        self.assertEqual(self.cached(UPSTREAM), NAMESPACE_JOBS.keys() - UNCACHED_JOBS)
 
     def test_a_fork_skips_the_namespace_cache(self) -> None:
         self.assertEqual(self.cached(FORK), set())
