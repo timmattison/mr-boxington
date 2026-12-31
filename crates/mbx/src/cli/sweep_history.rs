@@ -72,17 +72,39 @@ impl Settings {
     }
 }
 
-/// A number of things that a collection removed, and their bytes.
-#[derive(Debug, Default, Serialize)]
+/// A number of things that a collection removed, and their bytes. `None` when
+/// a pass failed, because it can remove things before it fails.
+#[derive(Debug, Serialize)]
 pub(super) struct Removed {
-    removed_count: u64,
-    removed_bytes: u64,
+    removed_count: Option<u64>,
+    removed_bytes: Option<u64>,
+}
+
+/// Nothing was removed.
+impl Default for Removed {
+    fn default() -> Self {
+        Self::known(0, 0)
+    }
 }
 
 impl Removed {
+    const UNKNOWN: Self = Self {
+        removed_count: None,
+        removed_bytes: None,
+    };
+
+    fn known(count: u64, bytes: u64) -> Self {
+        Self {
+            removed_count: Some(count),
+            removed_bytes: Some(bytes),
+        }
+    }
+
+    /// A sum with an unknown part is unknown.
     pub(super) fn add(&mut self, other: &Self) {
-        self.removed_count = self.removed_count.saturating_add(other.removed_count);
-        self.removed_bytes = self.removed_bytes.saturating_add(other.removed_bytes);
+        let sum = |a: Option<u64>, b: Option<u64>| a.zip(b).map(|(a, b)| a.saturating_add(b));
+        self.removed_count = sum(self.removed_count, other.removed_count);
+        self.removed_bytes = sum(self.removed_bytes, other.removed_bytes);
     }
 }
 
@@ -90,10 +112,7 @@ impl Removed {
 /// test binaries and executables while `cache_executables` is off.
 impl From<&store::CollectionDetail> for Removed {
     fn from(detail: &store::CollectionDetail) -> Self {
-        Self {
-            removed_count: detail.evicted_first_objects,
-            removed_bytes: detail.evicted_first_bytes,
-        }
+        Self::known(detail.evicted_first_objects, detail.evicted_first_bytes)
     }
 }
 
@@ -106,17 +125,29 @@ pub(super) struct Pass {
     remaining_bytes: Option<u64>,
 }
 
+impl Pass {
+    /// A pass that failed. It can remove things before it fails, thus only
+    /// what the class holds now can be told, in `remaining_bytes`.
+    pub(super) fn failed(remaining_bytes: Option<u64>) -> Self {
+        Self {
+            before_bytes: None,
+            removed: Removed::UNKNOWN,
+            remaining_bytes,
+        }
+    }
+}
+
 /// What the store held before is in its [`store::CollectionDetail`].
 impl From<&store::GcOutcome> for Pass {
     fn from(outcome: &store::GcOutcome) -> Self {
         Self {
             before_bytes: None,
-            removed: Removed {
-                removed_count: outcome
+            removed: Removed::known(
+                outcome
                     .removed_objects
                     .saturating_add(outcome.removed_action_results),
-                removed_bytes: outcome.removed_bytes,
-            },
+                outcome.removed_bytes,
+            ),
             remaining_bytes: Some(outcome.remaining_bytes),
         }
     }
@@ -127,10 +158,10 @@ impl From<&target::CollectionOutcome> for Pass {
     fn from(outcome: &target::CollectionOutcome) -> Self {
         Self {
             before_bytes: Some(outcome.bytes_before),
-            removed: Removed {
-                removed_count: outcome.removed_views.saturating_add(outcome.removed_units),
-                removed_bytes: outcome.freed_bytes(),
-            },
+            removed: Removed::known(
+                outcome.removed_views.saturating_add(outcome.removed_units),
+                outcome.freed_bytes(),
+            ),
             remaining_bytes: Some(outcome.remaining_bytes),
         }
     }
@@ -145,12 +176,12 @@ impl From<&incremental::PruneOutcome> for Pass {
                     .remaining_bytes
                     .saturating_add(outcome.removed_bytes),
             ),
-            removed: Removed {
-                removed_count: outcome
+            removed: Removed::known(
+                outcome
                     .removed_units
                     .saturating_add(outcome.removed_sessions),
-                removed_bytes: outcome.removed_bytes,
-            },
+                outcome.removed_bytes,
+            ),
             remaining_bytes: Some(outcome.remaining_bytes),
         }
     }
@@ -164,10 +195,7 @@ impl From<&out_dir::PruneOutcome> for Pass {
                     .remaining_bytes
                     .saturating_add(outcome.removed_bytes),
             ),
-            removed: Removed {
-                removed_count: outcome.removed_directories,
-                removed_bytes: outcome.removed_bytes,
-            },
+            removed: Removed::known(outcome.removed_directories, outcome.removed_bytes),
             remaining_bytes: Some(outcome.remaining_bytes),
         }
     }
@@ -179,12 +207,12 @@ impl From<&build_server::PruneOutcome> for Pass {
         let listed_whole = outcome.unlisted == 0;
         Self {
             before_bytes: listed_whole.then_some(outcome.bytes_before),
-            removed: Removed {
-                removed_count: outcome
+            removed: Removed::known(
+                outcome
                     .removed_inputs
                     .saturating_add(outcome.removed_sandboxes),
-                removed_bytes: outcome.removed_bytes,
-            },
+                outcome.removed_bytes,
+            ),
             remaining_bytes: listed_whole.then_some(outcome.remaining_bytes),
         }
     }
@@ -220,13 +248,20 @@ impl Class {
     ) -> Self {
         match outcome {
             Some(outcome) => Self::first(outcome),
-            None if build_server::state_dir(&config.cache_dir).is_dir() => Self::default(),
+            None if build_server::state_dir(&config.cache_dir).is_dir() => {
+                Self::first(Pass::failed(None))
+            }
             None => Self::first(&build_server::PruneOutcome::default()),
         }
     }
 
-    /// A pass failed, and `bytes` is what the class holds now, if that can be
-    /// told.
+    /// Whether what the class holds after its passes could be measured.
+    pub(super) fn has_size(&self) -> bool {
+        self.after_bytes.is_some()
+    }
+
+    /// A second measurement of what the class holds, when the first one after
+    /// its passes did not succeed.
     pub(super) fn holds(&mut self, bytes: Option<u64>) {
         self.after_bytes = bytes;
     }
@@ -356,12 +391,10 @@ impl Collection {
     }
 
     /// Count the results of whole compiler versions that the collection
-    /// removed before it measured the store.
-    pub(super) fn removed_compilers(&mut self, stale: &store::GcOutcome) {
-        self.classes
-            .action_store
-            .removed
-            .add(&Pass::from(stale).removed);
+    /// removed before it measured the store. `None` for a pass that failed.
+    pub(super) fn removed_compilers(&mut self, stale: Option<&store::GcOutcome>) {
+        let removed = stale.map_or(Removed::UNKNOWN, |stale| Pass::from(stale).removed);
+        self.classes.action_store.removed.add(&removed);
     }
 
     /// Count the sweep of the store to its budget.
@@ -372,13 +405,19 @@ impl Collection {
     ) {
         let action_store = &mut self.classes.action_store;
         // The compiler versions were gone when the sweep measured the store.
-        action_store.before_bytes = Some(
-            detail
-                .bytes_before
-                .saturating_add(action_store.removed.removed_bytes),
-        );
+        action_store.before_bytes = action_store
+            .removed
+            .removed_bytes
+            .map(|removed| detail.bytes_before.saturating_add(removed));
         action_store.add(outcome);
         self.executables_first.add(&detail.into());
+    }
+
+    /// Count a sweep of the store that failed, and left `remaining` bytes if
+    /// that can be told. What went first is in that sweep, thus not known.
+    pub(super) fn store_sweep_failed(&mut self, remaining: Option<u64>) {
+        self.classes.action_store.add(Pass::failed(remaining));
+        self.executables_first = Removed::UNKNOWN;
     }
 
     /// Append the line of this collection. The caller holds the collector

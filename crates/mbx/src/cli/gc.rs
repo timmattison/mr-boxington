@@ -139,51 +139,23 @@ pub(super) fn run(
     // The collector below remains the authority for store errors. Estimating
     // a combined budget must not prevent independent target collection when
     // the action store is damaged.
-    let mut accounting_complete = true;
     let generated = collect_generated_first(
         config,
         incremental_limit,
         retention.target_max_age,
         dry_run,
-        &mut accounting_complete,
+        &mut history.classes.generated,
     );
-    if accounting_complete {
-        history.classes.generated = sweep_history::Class::first(&generated);
-    }
-    let incremental = match crate::incremental::collect(
-        &config.cache_dir.join("incremental"),
+    let incremental = collect_incremental_after_generated(
+        config,
+        retention,
         incremental_limit.map(|share| share.saturating_sub(generated.remaining_bytes)),
-        retention.incremental_max_age,
-        dry_run,
-        // A short disk takes the last hour's units too.
         incremental_disk,
-        // The budget compilers check their state against.
-        retention.incremental_max_bytes,
-    ) {
-        Ok(outcome) => {
-            history.classes.incremental = sweep_history::Class::first(&outcome);
-            outcome
-        }
-        Err(error) => {
-            log::warn!("learned incremental state was not collected: {error}");
-            let stats = crate::incremental::stats(&config.cache_dir.join("incremental"));
-            history
-                .classes
-                .incremental
-                .holds(stats.as_ref().ok().map(|stats| stats.bytes));
-            let stats = stats.unwrap_or_else(|_| {
-                accounting_complete = false;
-                Default::default()
-            });
-            crate::incremental::PruneOutcome {
-                remaining_directories: stats.directories,
-                remaining_units: stats.units,
-                remaining_bytes: stats.bytes,
-                untracked_directories: stats.untracked_directories,
-                ..crate::incremental::PruneOutcome::default()
-            }
-        }
-    };
+        dry_run,
+        &mut history.classes.incremental,
+    );
+    let accounting_complete =
+        history.classes.generated.has_size() && history.classes.incremental.has_size();
     // What survives counts against the combined budget the same as learned
     // incremental state: bytes on the disk the limit was set for.
     let reserved_bytes = incremental
@@ -235,7 +207,10 @@ pub(super) fn run(
         Err(_) => None,
     };
     if pruned.is_err() {
-        history.classes.targets.holds(projected_target_bytes);
+        history
+            .classes
+            .targets
+            .add(sweep_history::Pass::failed(projected_target_bytes));
     }
     let non_store_bytes = projected_target_bytes
         .filter(|_| accounting_complete)
@@ -266,16 +241,17 @@ pub(super) fn run(
             // A failed age-based pass is housekeeping the budget sweep covers.
             // A version the user named is the point of the run: sweep the
             // budget anyway, then report that the removal did not happen.
-            let stale =
-                checked_stale_compilers(&store, &selection, false).unwrap_or_else(|error| {
+            let stale = checked_stale_compilers(&store, &selection, false)
+                .map_err(|error| {
                     log::warn!("compiler versions were not collected: {error}");
                     if selection.release.is_some() {
                         named_failure = Some(error);
                     }
-                    store::GcOutcome::default()
-                });
+                })
+                .ok();
+            history.removed_compilers(stale.as_ref());
+            let stale = stale.unwrap_or_default();
             let stale_bytes = stale.removed_bytes;
-            history.removed_compilers(&stale);
             (
                 store_collector
                     .collect_in_detail(store_budget)
@@ -329,7 +305,7 @@ pub(super) fn run(
                 // Before the report, as below: printing to a closed pipe ends
                 // the run, and the targets and private state are already gone.
                 record_free_space(config);
-                history.classes.action_store.holds(stored_bytes(&store));
+                history.store_sweep_failed(stored_bytes(&store));
                 low_disk.add_to(&mut history);
                 history.record(config, retention);
             }
@@ -671,14 +647,60 @@ fn collect_generated_first(
     share: Option<u64>,
     max_age: Option<Duration>,
     dry_run: bool,
-    accounting_complete: &mut bool,
+    class: &mut sweep_history::Class,
 ) -> crate::out_dir::PruneOutcome {
     let budget = share.map(|share| {
         let cap = share / 10;
         crate::out_dir::stats(&config.cache_dir.join(crate::out_dir::ROOT))
             .map_or(cap, |stats| stats.remaining_bytes.min(cap))
     });
-    collect_generated(config, budget, max_age, dry_run, accounting_complete)
+    collect_generated(config, budget, max_age, dry_run, class)
+}
+
+/// Collect learned incremental state to `share`, what the generated trees left
+/// of their common budget, and count the pass in `class`.
+///
+/// A failure is logged and counts as nothing freed. What is left is measured,
+/// so it still counts against the combined budget.
+fn collect_incremental_after_generated(
+    config: &Config,
+    retention: &RetentionSettings,
+    share: Option<u64>,
+    disk: crate::incremental::Disk,
+    dry_run: bool,
+    class: &mut sweep_history::Class,
+) -> crate::incremental::PruneOutcome {
+    let root = config.cache_dir.join("incremental");
+    match crate::incremental::collect(
+        &root,
+        share,
+        retention.incremental_max_age,
+        dry_run,
+        // A short disk takes the last hour's units too.
+        disk,
+        // The budget compilers check their state against.
+        retention.incremental_max_bytes,
+    ) {
+        Ok(outcome) => {
+            *class = sweep_history::Class::first(&outcome);
+            outcome
+        }
+        Err(error) => {
+            log::warn!("learned incremental state was not collected: {error}");
+            let stats = crate::incremental::stats(&root).ok();
+            class.add(sweep_history::Pass::failed(
+                stats.as_ref().map(|stats| stats.bytes),
+            ));
+            let stats = stats.unwrap_or_default();
+            crate::incremental::PruneOutcome {
+                remaining_directories: stats.directories,
+                remaining_units: stats.units,
+                remaining_bytes: stats.bytes,
+                untracked_directories: stats.untracked_directories,
+                ..crate::incremental::PruneOutcome::default()
+            }
+        }
+    }
 }
 
 /// Collect the stable copies of build-script output nothing has used lately.
@@ -692,7 +714,7 @@ fn collect_generated(
     max_bytes: Option<u64>,
     max_age: Option<std::time::Duration>,
     dry_run: bool,
-    accounting_complete: &mut bool,
+    class: &mut sweep_history::Class,
 ) -> crate::out_dir::PruneOutcome {
     match crate::out_dir::collect(
         &config.cache_dir.join(crate::out_dir::ROOT),
@@ -700,7 +722,10 @@ fn collect_generated(
         max_age,
         dry_run,
     ) {
-        Ok(outcome) => outcome,
+        Ok(outcome) => {
+            *class = sweep_history::Class::first(&outcome);
+            outcome
+        }
         Err(error) => {
             log::warn!("generated source trees were not collected: {error}");
             // Still on the disk, so still against the budget: measure what
@@ -708,14 +733,14 @@ fn collect_generated(
             // root that cannot be listed cannot be measured either, and the
             // sweep goes on without the number rather than not at all, since
             // one unreadable directory must not stop every other collection.
-            match crate::out_dir::stats(&config.cache_dir.join(crate::out_dir::ROOT)) {
-                Some(outcome) => outcome,
-                None => {
-                    *accounting_complete = false;
-                    log::warn!("generated source trees could not be measured");
-                    crate::out_dir::PruneOutcome::default()
-                }
-            }
+            let stats = crate::out_dir::stats(&config.cache_dir.join(crate::out_dir::ROOT));
+            class.add(sweep_history::Pass::failed(
+                stats.as_ref().map(|stats| stats.remaining_bytes),
+            ));
+            stats.unwrap_or_else(|| {
+                log::warn!("generated source trees could not be measured");
+                crate::out_dir::PruneOutcome::default()
+            })
         }
     }
 }
@@ -956,25 +981,8 @@ fn store_collector<'a>(store: &'a Path, retention: &RetentionSettings) -> store:
     }
 }
 
-/// One line describing what a sweep evicted.
-///
-/// Shared so the explicit command and the automatic sweep cannot drift into
-/// describing the same outcome two different ways.
-/// Drop the results of compiler versions `gc.rustc_max_age` has aged out.
-///
-/// Failure is logged and forgotten: the budget sweep that follows is the
-/// store's main collection and must still run.
-fn stale_compilers(
-    store: &Path,
-    selection: &store::CompilerSelection,
-    dry_run: bool,
-) -> store::GcOutcome {
-    checked_stale_compilers(store, selection, dry_run).unwrap_or_else(|error| {
-        log::warn!("stale compiler versions were not collected: {error}");
-        store::GcOutcome::default()
-    })
-}
-
+/// Drop the results of compiler versions `gc.rustc_max_age` has aged out, and
+/// of the one that `selection` names.
 fn checked_stale_compilers(
     store: &Path,
     selection: &store::CompilerSelection,
@@ -995,6 +1003,10 @@ fn with_stale_compilers(
     stale
 }
 
+/// One line describing what a sweep evicted.
+///
+/// Shared so the explicit command and the automatic sweep cannot drift into
+/// describing the same outcome two different ways.
 pub(super) fn evictions(outcome: &store::GcOutcome) -> String {
     format!(
         "evicted {} objects and {} action results ({} logical); {} logical remain",
@@ -1102,8 +1114,13 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
         max_age: retention.rustc_max_age,
         release: None,
     };
-    let stale = stale_compilers(&config.store_dir(), &selection, false);
-    history.removed_compilers(&stale);
+    // A failure is logged and forgotten: the budget sweep that follows is the
+    // store's main collection and must still run.
+    let stale = checked_stale_compilers(&config.store_dir(), &selection, false)
+        .map_err(|error| log::warn!("stale compiler versions were not collected: {error}"))
+        .ok();
+    history.removed_compilers(stale.as_ref());
+    let stale = stale.unwrap_or_default();
     let collected = store_collector(&config.store_dir(), retention).collect_in_detail(store_budget);
     let outcome = match collected {
         Ok((outcome, detail)) => {
@@ -1115,7 +1132,7 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
             // The budget sweep did not measure the store, so measure it here
             // rather than report the empty default as what remains.
             let remaining = stored_bytes(&config.store_dir());
-            history.classes.action_store.holds(remaining);
+            history.store_sweep_failed(remaining);
             with_stale_compilers(
                 stale,
                 store::GcOutcome {
@@ -1515,8 +1532,9 @@ fn claimed_report_path(report: &Path) -> PathBuf {
 
 /// What one target collection left behind, and what it reclaimed.
 pub(super) struct PruneReport {
-    /// `None` when collection failed, so a caller sizing a combined budget
-    /// knows to measure rather than assume.
+    /// What the targets, incremental state, and generated trees hold. `None`
+    /// when one of them could not be measured, so a caller sizing a combined
+    /// budget knows to measure again rather than assume.
     remaining_bytes: Option<u64>,
     pub(super) freed_bytes: u64,
     /// The lines describing removed target directories and units.
@@ -1541,43 +1559,25 @@ pub(super) fn prune_targets(
         incremental_limit(config, retention, store_reserve, &mut low_disk);
     let incremental_disk =
         incremental_disk(config, retention, !low_disk.is_empty(), incremental_budget);
-    let mut accounting_complete = true;
+    let mut classes = sweep_history::Classes::default();
     let generated = collect_generated_first(
         config,
         incremental_limit,
         retention.target_max_age,
         false,
-        &mut accounting_complete,
+        &mut classes.generated,
     );
-    let mut classes = sweep_history::Classes::default();
-    if accounting_complete {
-        classes.generated = sweep_history::Class::first(&generated);
-    }
-    let incremental = crate::incremental::collect(
-        &config.cache_dir.join("incremental"),
+    let incremental = collect_incremental_after_generated(
+        config,
+        retention,
         incremental_limit.map(|share| share.saturating_sub(generated.remaining_bytes)),
-        retention.incremental_max_age,
-        false,
-        // A short disk takes the last hour's units too.
         incremental_disk,
-        // The budget compilers check their state against.
-        retention.incremental_max_bytes,
+        false,
+        &mut classes.incremental,
     );
-    let (incremental_bytes, incremental_remaining) = match incremental {
-        Ok(outcome) => {
-            classes.incremental = sweep_history::Class::first(&outcome);
-            (outcome.removed_bytes, outcome.remaining_bytes)
-        }
-        Err(error) => {
-            log::warn!("learned incremental state was not collected: {error}");
-            let measured = crate::incremental::stats(&config.cache_dir.join("incremental"))
-                .ok()
-                .map(|stats| stats.bytes);
-            classes.incremental.holds(measured);
-            accounting_complete &= measured.is_some();
-            (0, measured.unwrap_or(0))
-        }
-    };
+    let accounting_complete = classes.generated.has_size() && classes.incremental.has_size();
+    let (incremental_bytes, incremental_remaining) =
+        (incremental.removed_bytes, incremental.remaining_bytes);
     if generated.removed_directories > 0 {
         crate::session::note(&format!(
             "mbx[gc]: {}",
@@ -1621,8 +1621,14 @@ pub(super) fn prune_targets(
         }
         Err(error) => {
             log::warn!("target directories were not collected: {error}");
+            let measured = target::stats(&config.target.root)
+                .ok()
+                .map(|stats| stats.bytes);
+            classes.targets.add(sweep_history::Pass::failed(measured));
             PruneReport {
-                remaining_bytes: None,
+                remaining_bytes: measured
+                    .filter(|_| accounting_complete)
+                    .map(|bytes| bytes.saturating_add(incremental_remaining)),
                 freed_bytes: incremental_bytes,
                 removals: Vec::new(),
                 classes,
@@ -1653,10 +1659,13 @@ pub(super) struct LowDiskCollection {
     /// Whether `lines` already says what the store kept for pending exports,
     /// so a later round over the same store does not say it again.
     reported_kept_exports: bool,
+    /// Each tier with a round that failed, and what it held after that, if
+    /// that can be told. A failed round is the last one of its tier.
+    failed: Vec<(LowDiskTier, Option<u64>)>,
     pub(super) lines: Vec<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum LowDiskTier {
     BuildServer,
     Incremental,
@@ -1760,6 +1769,8 @@ fn collect_low_disk_build_server(
         // Unmeasured, take nothing: collecting to zero would take everything.
         Some(usage.map_or(u64::MAX, |usage| usage.saturating_sub(shortfall)))
     }) else {
+        let held = build_server::stats(&state).map(|stats| stats.remaining_bytes);
+        collection.failed.push((LowDiskTier::BuildServer, held));
         return false;
     };
     if !measured {
@@ -1810,6 +1821,10 @@ fn collect_low_disk_incremental(
         Ok(outcome) => outcome,
         Err(error) => {
             log::warn!("learned incremental state was not collected: {error}");
+            let held = crate::incremental::stats(&root)
+                .ok()
+                .map(|stats| stats.bytes);
+            collection.failed.push((LowDiskTier::Incremental, held));
             return false;
         }
     };
@@ -1850,6 +1865,8 @@ fn collect_low_disk_generated(
         Ok(outcome) => outcome,
         Err(error) => {
             log::warn!("generated source trees were not collected: {error}");
+            let held = crate::out_dir::stats(&root).map(|stats| stats.remaining_bytes);
+            collection.failed.push((LowDiskTier::Generated, held));
             return false;
         }
     };
@@ -1895,6 +1912,10 @@ pub(super) fn collect_low_disk_targets(
         Ok(outcome) => outcome,
         Err(error) => {
             log::warn!("target directories were not collected: {error}");
+            let held = target::stats(&config.target.root)
+                .ok()
+                .map(|stats| stats.bytes);
+            collection.failed.push((LowDiskTier::Targets, held));
             return false;
         }
     };
@@ -1930,6 +1951,9 @@ fn collect_low_disk_store(
         Ok(swept) => swept,
         Err(error) => {
             log::warn!("the store was not swept: {error}");
+            collection
+                .failed
+                .push((LowDiskTier::Store, stored_bytes(&store)));
             return false;
         }
     };
@@ -2085,6 +2109,20 @@ impl LowDiskCollection {
         }
         if let Some(outcome) = &self.store {
             classes.action_store.add(outcome);
+        }
+        // After the outcomes: a failed round is the last one of its tier.
+        for &(tier, held) in &self.failed {
+            let class = match tier {
+                LowDiskTier::BuildServer => &mut history.classes.build_server,
+                LowDiskTier::Incremental => &mut history.classes.incremental,
+                LowDiskTier::Generated => &mut history.classes.generated,
+                LowDiskTier::Targets => &mut history.classes.targets,
+                LowDiskTier::Store => {
+                    history.store_sweep_failed(held);
+                    continue;
+                }
+            };
+            class.add(sweep_history::Pass::failed(held));
         }
     }
 
@@ -2522,8 +2560,8 @@ fn incremental_disk(
                 Some(budget),
                 retention.target_max_age,
                 true,
-                // The collection itself reports what it cannot measure.
-                &mut true,
+                // The collection itself records what it finds.
+                &mut sweep_history::Class::default(),
             );
             budget.saturating_sub(generated.remaining_bytes)
         }),
