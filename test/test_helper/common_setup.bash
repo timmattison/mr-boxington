@@ -53,6 +53,10 @@ _common_setup() {
   # includes executables. crates/mbx/tests/build/cache_executables.rs tests the
   # default.
   export MBX_CACHE_EXECUTABLES=1
+  # A build starts its collector as a separate process, which can outlive the
+  # test. It then makes the cache again while Bats removes the directory of the
+  # test, and that removal fails the whole run.
+  export MBX_GC_AUTO=0
   mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"
   cd "$BATS_TEST_TMPDIR" || return 1
 }
