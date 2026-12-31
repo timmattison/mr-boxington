@@ -269,7 +269,7 @@ impl StoreBudget {
         Self {
             max_bytes,
             applied_bytes,
-            lowered_by: (applied_bytes < max_bytes).then(|| OtherClasses {
+            lowered_by: (applied_bytes < max_bytes).then_some(OtherClasses {
                 targets: classes.targets.after_bytes,
                 incremental: classes.incremental.after_bytes,
                 generated: classes.generated.after_bytes,
