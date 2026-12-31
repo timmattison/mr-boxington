@@ -73,6 +73,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn two_generations_stay_below_two_times_the_limit() {
+        const LIMIT: u64 = 1000;
+        let log = RotatingLog {
+            file: "log.jsonl",
+            previous: "log.jsonl.1",
+            lock: None,
+            max_bytes: LIMIT,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = |name: &str| std::fs::metadata(dir.path().join(name)).map_or(0, |m| m.len());
+        let mut rotations = 0;
+        for number in 0..40_usize {
+            let mut line = vec![b'x'; 100 + number * 7];
+            line.push(b'\n');
+            let before = bytes(log.file);
+            log.append(dir.path(), &line).unwrap();
+            rotations += usize::from(bytes(log.file) < before);
+            assert!(
+                bytes(log.file) + bytes(log.previous) < 2 * LIMIT,
+                "after line {number}: {} and {} bytes",
+                bytes(log.file),
+                bytes(log.previous)
+            );
+        }
+        assert!(rotations > 2, "the previous generation was replaced too");
+    }
+
+    #[test]
     fn short_append_salvages_framing_without_retrying_the_record() {
         #[derive(Default)]
         struct Writer {
