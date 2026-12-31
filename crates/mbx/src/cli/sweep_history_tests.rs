@@ -43,12 +43,15 @@ fn swept_config(root: &Path) -> Config {
     config
 }
 
+/// Store an object of each size, the first one used the longest ago.
 fn store_objects(store: &Path, sizes: &[usize]) {
-    for (index, size) in sizes.iter().enumerate() {
-        let contents = vec![u8::try_from(index).unwrap(); *size];
-        LocalCas::new(store)
-            .store_bytes(&CacheDigest::blake3(&contents), &contents)
-            .unwrap();
+    let cas = LocalCas::new(store);
+    for (index, size) in (0_u8..).zip(sizes) {
+        let contents = vec![index; *size];
+        let digest = CacheDigest::blake3(&contents);
+        cas.store_bytes(&digest, &contents).unwrap();
+        let used = filetime::FileTime::from_unix_time(i64::from(index) + 1, 0);
+        crate::filetime_compat::set_file_times(cas.path_for(&digest).unwrap(), used, used).unwrap();
     }
 }
 
@@ -260,6 +263,7 @@ fn break_class(config: &Config, class: &str) {
         "targets" => config.target.root.join("v1"),
         "incremental" => config.cache_dir.join("incremental"),
         "generated" => config.cache_dir.join(crate::out_dir::ROOT),
+        "action_store" => config.store_dir().join("cas/v1"),
         _ => unreachable!("{class}"),
     };
     // A file where a directory is required fails listing on every platform,
@@ -271,7 +275,7 @@ fn break_class(config: &Config, class: &str) {
 #[test]
 fn a_class_that_cannot_be_measured_has_no_size() {
     for automatic in [false, true] {
-        for class in ["targets", "incremental", "generated"] {
+        for class in ["targets", "incremental", "generated", "action_store"] {
             let directory = tempfile::tempdir().unwrap();
             let config = swept_config(directory.path());
             break_class(&config, class);
@@ -281,11 +285,21 @@ fn a_class_that_cannot_be_measured_has_no_size() {
                 run_automatic(&config, &retention).unwrap();
             } else {
                 let result = gc::run(&config, None, false, false, None, &retention);
-                assert_eq!(result.is_err(), class == "targets");
+                assert_eq!(
+                    result.is_err(),
+                    ["targets", "action_store"].contains(&class),
+                    "{class}: {result:?}"
+                );
             }
 
             let line = &history(&config.store_dir())[0];
-            for name in ["targets", "incremental", "generated", "build_server"] {
+            for name in [
+                "targets",
+                "incremental",
+                "generated",
+                "build_server",
+                "action_store",
+            ] {
                 let size = if name == class { json!(null) } else { json!(0) };
                 assert_eq!(
                     line["classes"][name],
@@ -494,7 +508,11 @@ fn store_compilation(store: &Path, arguments: &[&str], size: usize) -> (u64, u64
         version: 1,
     };
     let output_root = put(&serde_json::to_vec(&tree).unwrap());
-    let descriptor = json!({ "kind": "rustc", "arguments": arguments });
+    let descriptor = json!({
+        "kind": "rustc",
+        "arguments": arguments,
+        "compiler": { "rustc_version": "rustc 1.97.1 (abc123def 2026-09-01)" },
+    });
     let action = put(&serde_json::to_vec(&descriptor).unwrap());
     LocalActionCache::new(store)
         .store(&RemoteActionResult {
@@ -507,22 +525,56 @@ fn store_compilation(store: &Path, arguments: &[&str], size: usize) -> (u64, u64
     objects
 }
 
+const PROGRAM: [&str; 5] = [
+    "--crate-name",
+    "program",
+    "--crate-type",
+    "bin",
+    "--emit=dep-info,link",
+];
+const LIBRARY: [&str; 5] = [
+    "--crate-name",
+    "library",
+    "--crate-type",
+    "lib",
+    "--emit=dep-info,metadata,link",
+];
+
+/// The results of a compiler version go before the store is measured for its
+/// budget, and they were in it before the collection all the same.
+#[test]
+fn a_line_counts_the_results_of_a_removed_compiler_version() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = swept_config(directory.path());
+    let store = config.store_dir();
+    let (objects, _) = store_compilation(&store, &LIBRARY, 5000);
+    let compiled = bytes_on_disk(&store);
+    store_objects(&store, &[90]);
+
+    gc::run(
+        &config,
+        None,
+        false,
+        false,
+        Some("1.97.1"),
+        &RetentionSettings::default(),
+    )
+    .unwrap();
+
+    assert_eq!(bytes_on_disk(&store), 90);
+    assert_eq!(
+        history(&store)[0]["classes"]["action_store"],
+        json!({
+            "before_bytes": compiled + 90,
+            "after_bytes": 90,
+            "removed_count": objects + 1,
+            "removed_bytes": compiled,
+        })
+    );
+}
+
 #[test]
 fn a_line_gives_the_executables_that_went_first() {
-    const PROGRAM: [&str; 5] = [
-        "--crate-name",
-        "program",
-        "--crate-type",
-        "bin",
-        "--emit=dep-info,link",
-    ];
-    const LIBRARY: [&str; 5] = [
-        "--crate-name",
-        "library",
-        "--crate-type",
-        "lib",
-        "--emit=dep-info,metadata,link",
-    ];
     for automatic in [false, true] {
         for first in [false, true] {
             for short in [false, true] {

@@ -72,10 +72,34 @@ impl Settings {
     }
 }
 
-/// What one pass over a class removed, and what it left.
-pub(super) struct Pass {
+/// A number of things that a collection removed, and their bytes.
+#[derive(Debug, Default, Serialize)]
+pub(super) struct Removed {
     removed_count: u64,
     removed_bytes: u64,
+}
+
+impl Removed {
+    pub(super) fn add(&mut self, other: &Self) {
+        self.removed_count = self.removed_count.saturating_add(other.removed_count);
+        self.removed_bytes = self.removed_bytes.saturating_add(other.removed_bytes);
+    }
+}
+
+/// The objects that the store gave up before all others, which are those of
+/// test binaries and executables while `cache_executables` is off.
+impl From<&store::CollectionDetail> for Removed {
+    fn from(detail: &store::CollectionDetail) -> Self {
+        Self {
+            removed_count: detail.evicted_first_objects,
+            removed_bytes: detail.evicted_first_bytes,
+        }
+    }
+}
+
+/// What one pass over a class removed, and what it left.
+pub(super) struct Pass {
+    removed: Removed,
     /// `None` when the pass could not see all of the class.
     remaining_bytes: Option<u64>,
 }
@@ -83,10 +107,12 @@ pub(super) struct Pass {
 impl From<&store::GcOutcome> for Pass {
     fn from(outcome: &store::GcOutcome) -> Self {
         Self {
-            removed_count: outcome
-                .removed_objects
-                .saturating_add(outcome.removed_action_results),
-            removed_bytes: outcome.removed_bytes,
+            removed: Removed {
+                removed_count: outcome
+                    .removed_objects
+                    .saturating_add(outcome.removed_action_results),
+                removed_bytes: outcome.removed_bytes,
+            },
             remaining_bytes: Some(outcome.remaining_bytes),
         }
     }
@@ -96,8 +122,10 @@ impl From<&store::GcOutcome> for Pass {
 impl From<&target::CollectionOutcome> for Pass {
     fn from(outcome: &target::CollectionOutcome) -> Self {
         Self {
-            removed_count: outcome.removed_views.saturating_add(outcome.removed_units),
-            removed_bytes: outcome.freed_bytes(),
+            removed: Removed {
+                removed_count: outcome.removed_views.saturating_add(outcome.removed_units),
+                removed_bytes: outcome.freed_bytes(),
+            },
             remaining_bytes: Some(outcome.remaining_bytes),
         }
     }
@@ -107,10 +135,12 @@ impl From<&target::CollectionOutcome> for Pass {
 impl From<&incremental::PruneOutcome> for Pass {
     fn from(outcome: &incremental::PruneOutcome) -> Self {
         Self {
-            removed_count: outcome
-                .removed_units
-                .saturating_add(outcome.removed_sessions),
-            removed_bytes: outcome.removed_bytes,
+            removed: Removed {
+                removed_count: outcome
+                    .removed_units
+                    .saturating_add(outcome.removed_sessions),
+                removed_bytes: outcome.removed_bytes,
+            },
             remaining_bytes: Some(outcome.remaining_bytes),
         }
     }
@@ -119,8 +149,10 @@ impl From<&incremental::PruneOutcome> for Pass {
 impl From<&out_dir::PruneOutcome> for Pass {
     fn from(outcome: &out_dir::PruneOutcome) -> Self {
         Self {
-            removed_count: outcome.removed_directories,
-            removed_bytes: outcome.removed_bytes,
+            removed: Removed {
+                removed_count: outcome.removed_directories,
+                removed_bytes: outcome.removed_bytes,
+            },
             remaining_bytes: Some(outcome.remaining_bytes),
         }
     }
@@ -130,10 +162,12 @@ impl From<&out_dir::PruneOutcome> for Pass {
 impl From<&build_server::PruneOutcome> for Pass {
     fn from(outcome: &build_server::PruneOutcome) -> Self {
         Self {
-            removed_count: outcome
-                .removed_inputs
-                .saturating_add(outcome.removed_sandboxes),
-            removed_bytes: outcome.removed_bytes,
+            removed: Removed {
+                removed_count: outcome
+                    .removed_inputs
+                    .saturating_add(outcome.removed_sandboxes),
+                removed_bytes: outcome.removed_bytes,
+            },
             remaining_bytes: (outcome.unlisted == 0).then_some(outcome.remaining_bytes),
         }
     }
@@ -146,8 +180,8 @@ impl From<&build_server::PruneOutcome> for Pass {
 pub(super) struct Class {
     before_bytes: Option<u64>,
     after_bytes: Option<u64>,
-    removed_count: u64,
-    removed_bytes: u64,
+    #[serde(flatten)]
+    removed: Removed,
 }
 
 impl Class {
@@ -158,10 +192,9 @@ impl Class {
         Self {
             before_bytes: pass
                 .remaining_bytes
-                .map(|remaining| remaining.saturating_add(pass.removed_bytes)),
+                .map(|remaining| remaining.saturating_add(pass.removed.removed_bytes)),
             after_bytes: pass.remaining_bytes,
-            removed_count: pass.removed_count,
-            removed_bytes: pass.removed_bytes,
+            removed: pass.removed,
         }
     }
 
@@ -195,13 +228,8 @@ impl Class {
     /// Count a pass over the class, after those already counted.
     pub(super) fn add(&mut self, pass: impl Into<Pass>) {
         let pass = pass.into();
-        self.count(pass.removed_count, pass.removed_bytes);
+        self.removed.add(&pass.removed);
         self.after_bytes = pass.remaining_bytes;
-    }
-
-    fn count(&mut self, removed: u64, bytes: u64) {
-        self.removed_count = self.removed_count.saturating_add(removed);
-        self.removed_bytes = self.removed_bytes.saturating_add(bytes);
     }
 }
 
@@ -212,30 +240,6 @@ pub(super) struct Classes {
     pub(super) incremental: Class,
     pub(super) generated: Class,
     pub(super) build_server: Class,
-}
-
-/// The objects of test binaries and executables that the store gave up before
-/// all others, because `cache_executables` is off.
-#[derive(Debug, Default, Serialize)]
-pub(super) struct ExecutablesFirst {
-    removed_count: u64,
-    removed_bytes: u64,
-}
-
-impl ExecutablesFirst {
-    /// Count a pass over the store.
-    pub(super) fn add(&mut self, detail: &store::CollectionDetail) {
-        self.count(detail.evicted_first_objects, detail.evicted_first_bytes);
-    }
-
-    pub(super) fn add_all(&mut self, other: &Self) {
-        self.count(other.removed_count, other.removed_bytes);
-    }
-
-    fn count(&mut self, removed: u64, bytes: u64) {
-        self.removed_count = self.removed_count.saturating_add(removed);
-        self.removed_bytes = self.removed_bytes.saturating_add(bytes);
-    }
 }
 
 /// The size that the collection held the action store to.
@@ -316,7 +320,7 @@ struct Line<'a> {
     store_budget: &'a StoreBudget,
     short_disks: Vec<ShortDisk>,
     classes: &'a Classes,
-    executables_first: &'a ExecutablesFirst,
+    executables_first: &'a Removed,
     free_space: Vec<DiskFreeSpace>,
 }
 
@@ -328,7 +332,7 @@ pub(super) struct Collection {
     pub(super) store_budget: StoreBudget,
     pub(super) short_disks: ShortDisks,
     pub(super) classes: Classes,
-    pub(super) executables_first: ExecutablesFirst,
+    pub(super) executables_first: Removed,
 }
 
 impl Collection {
@@ -341,21 +345,17 @@ impl Collection {
             store_budget: StoreBudget::default(),
             short_disks: ShortDisks::default(),
             classes: Classes::default(),
-            executables_first: ExecutablesFirst::default(),
+            executables_first: Removed::default(),
         }
     }
 
     /// Count the results of whole compiler versions that the collection
     /// removed before it measured the store.
     pub(super) fn removed_compilers(&mut self, stale: &store::GcOutcome) {
-        let Pass {
-            removed_count,
-            removed_bytes,
-            ..
-        } = stale.into();
         self.classes
             .action_store
-            .count(removed_count, removed_bytes);
+            .removed
+            .add(&Pass::from(stale).removed);
     }
 
     /// Count the sweep of the store to its budget.
@@ -369,10 +369,10 @@ impl Collection {
         action_store.before_bytes = Some(
             detail
                 .bytes_before
-                .saturating_add(action_store.removed_bytes),
+                .saturating_add(action_store.removed.removed_bytes),
         );
         action_store.add(outcome);
-        self.executables_first.add(detail);
+        self.executables_first.add(&detail.into());
     }
 
     /// Append the line of this collection. The caller holds the collector

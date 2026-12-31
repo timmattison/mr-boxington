@@ -1649,7 +1649,7 @@ pub(super) struct LowDiskCollection {
     store: Option<store::GcOutcome>,
     freed_target_bytes: u64,
     short_disks: ShortDisks,
-    executables_first: sweep_history::ExecutablesFirst,
+    executables_first: sweep_history::Removed,
     /// Whether `lines` already says what the store kept for pending exports,
     /// so a later round over the same store does not say it again.
     reported_kept_exports: bool,
@@ -1933,7 +1933,7 @@ fn collect_low_disk_store(
             return false;
         }
     };
-    collection.executables_first.add(&swept.detail);
+    collection.executables_first.add(&(&swept.detail).into());
     let kept_export_objects = swept.kept_export_objects;
     let kept_export_bytes = swept.kept_export_bytes;
     let export_run_active = swept.export_run_active;
@@ -2069,7 +2069,7 @@ impl LowDiskCollection {
     /// Count this loop in the history, after the collections before it.
     fn add_to(&self, history: &mut sweep_history::Collection) {
         history.short_disks.note_all(&self.short_disks);
-        history.executables_first.add_all(&self.executables_first);
+        history.executables_first.add(&self.executables_first);
         let classes = &mut history.classes;
         if let Some(outcome) = &self.build_server {
             classes.build_server.add(outcome);
