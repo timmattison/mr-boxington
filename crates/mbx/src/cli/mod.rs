@@ -37,6 +37,7 @@ mod settings;
 mod setup;
 mod shim;
 mod stats;
+mod sweep_history;
 pub mod test_runner;
 mod tui;
 

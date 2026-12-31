@@ -2,6 +2,7 @@ use super::cache::{
     GcActionStoreReport, GcBuildServerReport, GcGeneratedReport, GcIncrementalReport, GcReport,
     GcTargetReport, print_json,
 };
+use super::sweep_history;
 use crate::build_server::inputs as build_server;
 use crate::config::{Config, RetentionSettings, SweepTriggers};
 use crate::{store, target};
@@ -115,6 +116,13 @@ pub(super) fn run(
     if !dry_run {
         collector.lock()?;
     }
+    let mut history = sweep_history::Collection::start(
+        config,
+        sweep_history::Trigger::Explicit(sweep_history::Flags {
+            max_size,
+            rustc_version: selection.release.clone(),
+        }),
+    );
     // Outside every combined budget: what a build server keeps for other
     // machines is held to its own. First, so the limits below see the disk
     // it gave back.
@@ -210,6 +218,7 @@ pub(super) fn run(
         .filter(|_| accounting_complete)
         .map(|bytes| bytes.saturating_add(reserved_bytes));
     let store_budget = store_budget(retention, max_bytes, non_store_bytes);
+    history.store_budget = sweep_history::StoreBudget::new(store_budget);
     // Small and never load-bearing: a swept flight costs at most one
     // compilation that would have been a hit, so it is not part of the
     // budget arithmetic or the dry run's accounting.
@@ -242,10 +251,14 @@ pub(super) fn run(
                     store::GcOutcome::default()
                 });
             let stale_bytes = stale.removed_bytes;
+            history.removed_compilers(&stale);
             (
                 store_collector
-                    .collect(store_budget)
-                    .map(|outcome| with_stale_compilers(stale, outcome)),
+                    .collect_in_detail(store_budget)
+                    .map(|(outcome, detail)| {
+                        history.swept_store(&outcome, &detail);
+                        with_stale_compilers(stale, outcome)
+                    }),
                 stale_bytes,
             )
         }
@@ -292,6 +305,9 @@ pub(super) fn run(
                 // Before the report, as below: printing to a closed pipe ends
                 // the run, and the targets and private state are already gone.
                 record_free_space(config);
+                history.store_not_swept(stored_bytes(&store));
+                low_disk.add_to(&mut history);
+                history.record(config, retention);
             }
             if !json {
                 for line in low_disk_notice.into_iter().chain(target_lines) {
@@ -327,6 +343,7 @@ pub(super) fn run(
     } else {
         collect_low_disk(config, retention)
     };
+    low_disk.add_to(&mut history);
     let low_disk_freed = low_disk.freed_bytes();
     let mut report_outcome = outcome;
     if let Some(low_store) = low_disk.store.take() {
@@ -356,6 +373,7 @@ pub(super) fn run(
         // the report, which a failed target collection or a closed pipe ends
         // early with everything else already removed.
         record_free_space(config);
+        history.record(config, retention);
     }
     let final_non_store_bytes =
         remeasured_non_store_bytes(config, retention, non_store_bytes, low_disk_freed);
@@ -1024,6 +1042,7 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
         assert_ne!(command.trim(), "panic", "test collector panic");
     }
     let mut sweep = Sweep::default();
+    let mut history = sweep_history::Collection::start(config, sweep_history::Trigger::Automatic);
     let build_server = collect_build_server_first(config, retention, false);
     let pruned = prune_targets(config, retention, config.gc.max_bytes);
     sweep.delta.freed_target_bytes = pruned.freed_bytes.saturating_add(
@@ -1049,6 +1068,7 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
         )
     });
     let store_budget = store_budget(retention, config.gc.max_bytes, non_store_bytes);
+    history.store_budget = sweep_history::StoreBudget::new(store_budget);
     crate::scheduler::prune_flights(&config.cache_dir);
     crate::scheduler::prune_test_history(&config.cache_dir);
     prune_probe_records(config);
@@ -1057,18 +1077,23 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
         release: None,
     };
     let stale = stale_compilers(&config.store_dir(), &selection, false);
-    let outcome = match store_collector(&config.store_dir(), retention).collect(store_budget) {
-        Ok(outcome) => with_stale_compilers(stale, outcome),
+    history.removed_compilers(&stale);
+    let collected = store_collector(&config.store_dir(), retention).collect_in_detail(store_budget);
+    let outcome = match collected {
+        Ok((outcome, detail)) => {
+            history.swept_store(&outcome, &detail);
+            with_stale_compilers(stale, outcome)
+        }
         Err(error) => {
             log::warn!("the store was not swept: {error}");
             // The budget sweep did not measure the store, so measure it here
             // rather than report the empty default as what remains.
-            let remaining =
-                store::stats(&config.store_dir()).map_or(0, |stats| stats.total_bytes());
+            let remaining = stored_bytes(&config.store_dir());
+            history.store_not_swept(remaining);
             with_stale_compilers(
                 stale,
                 store::GcOutcome {
-                    remaining_bytes: remaining,
+                    remaining_bytes: remaining.unwrap_or(0),
                     ..store::GcOutcome::default()
                 },
             )
@@ -1083,6 +1108,7 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
     // The loop measures the disk after every logical pass and reaches the
     // shared store only after private state and targets stop freeing bytes.
     let low_disk = collect_low_disk(config, retention);
+    low_disk.add_to(&mut history);
     let low_disk_freed = low_disk.freed_bytes();
     let low_store_freed = low_disk
         .store
@@ -1117,7 +1143,13 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
         build_server_holding(build_server.as_ref(), low_disk.build_server.as_ref()),
     );
     warn_if_still_low(config, retention);
+    history.record(config, retention);
     sweep
+}
+
+/// What the action store holds, or `None` when it cannot be measured.
+fn stored_bytes(store: &Path) -> Option<u64> {
+    store::stats(store).ok().map(|stats| stats.total_bytes())
 }
 
 /// Leave a record of what this cache occupies after a collection, for other
@@ -1991,6 +2023,13 @@ impl LowDiskCollection {
         total.remaining_bytes = outcome.remaining_bytes;
         total.remaining_views = outcome.remaining_views;
         self.targets = Some(total);
+    }
+
+    /// Count this loop in the history, after the collections before it.
+    fn add_to(&self, history: &mut sweep_history::Collection) {
+        if let Some(outcome) = &self.store {
+            history.classes.action_store.add(outcome);
+        }
     }
 
     fn freed_bytes(&self) -> u64 {
