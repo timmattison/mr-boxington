@@ -1,11 +1,17 @@
 //! Best-effort observations; rotation deliberately accepts concurrent lost lines.
 use super::*;
-use std::io::{BufRead, BufReader, Write};
+use crate::rotating_log::{MAX_BYTES, RotatingLog};
+use std::io::{BufRead, BufReader};
 
 const FILE: &str = "observations.jsonl";
 const PREVIOUS: &str = "observations.jsonl.1";
 const LOCK: &str = "observations.lock";
-const MAX_BYTES: u64 = 8 * 1024 * 1024;
+const LOG: RotatingLog = RotatingLog {
+    file: FILE,
+    previous: PREVIOUS,
+    lock: Some(LOCK),
+    max_bytes: MAX_BYTES,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Admission {
@@ -225,42 +231,7 @@ fn append(dir: &Path, mut observation: Observation) -> Result<()> {
     let mut line = serde_json::to_vec(&observation)?;
     line.push(b'\n');
     eyre::ensure!(line.len() < 1024, "observation exceeds line size limit");
-    append_line(dir, FILE, PREVIOUS, LOCK, &line)
-}
-
-/// Shared best-effort rotation and single O_APPEND write for scheduler logs.
-pub(super) fn append_line(
-    dir: &Path,
-    filename: &str,
-    previous: &str,
-    lockname: &str,
-    line: &[u8],
-) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let path = dir.join(filename);
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_BYTES) {
-        let mut lock = fslock::LockFile::open(&dir.join(lockname))?;
-        if lock.try_lock()? && std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_BYTES) {
-            // Replaces the previous generation. A writer that already opened
-            // the old inode can lose its line if another rotation overtakes it.
-            std::fs::rename(&path, dir.join(previous))?;
-        }
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    write_line(&mut file, line)
-}
-
-fn write_line(file: &mut impl Write, line: &[u8]) -> Result<()> {
-    if file.write(line)? != line.len() {
-        // Do not retry the record. This newline is a separate append, so a
-        // concurrent writer's line can still land before it and be lost.
-        let _ = file.write(b"\n");
-        eyre::bail!("short scheduler event write");
-    }
-    Ok(())
+    LOG.append(dir, &line)
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -505,6 +476,7 @@ fn utc(ms: Option<u64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
 
     fn pool(dir: &Path, bytes: u64) -> Pool {
         let mut pool = Pool::new(dir.into(), 16, bytes, SchedulerPriority::Normal);
@@ -553,55 +525,6 @@ mod tests {
             use std::os::windows::process::ExitStatusExt;
             ExitStatus::from_raw(code)
         }
-    }
-
-    #[test]
-    fn short_append_salvages_framing_without_retrying_the_record() {
-        #[derive(Default)]
-        struct Writer {
-            bytes: Vec<u8>,
-            calls: usize,
-            short: Option<usize>,
-            fail_newline: bool,
-        }
-        impl Write for Writer {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.calls += 1;
-                if bytes == b"\n" && self.fail_newline {
-                    return Err(std::io::Error::other("newline failed"));
-                }
-                let count = self.short.take().unwrap_or(bytes.len());
-                self.bytes.extend_from_slice(&bytes[..count]);
-                Ok(count)
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut writer = Writer {
-            short: Some(3),
-            ..Default::default()
-        };
-        assert!(write_line(&mut writer, b"{\"event\":1}\n").is_err());
-        assert_eq!(writer.bytes, b"{\"e\n");
-        assert_eq!(writer.calls, 2);
-        write_line(&mut writer, b"{\"event\":2}\n").unwrap();
-        assert_eq!(writer.calls, 3);
-        let last = writer.bytes.split(|b| *b == b'\n').nth(1).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(last).unwrap()["event"],
-            2
-        );
-        let mut failed = Writer {
-            short: Some(3),
-            fail_newline: true,
-            ..Default::default()
-        };
-        assert!(write_line(&mut failed, b"{\"event\":1}\n").is_err());
-        assert_eq!(failed.calls, 2);
-        let mut normal = Writer::default();
-        write_line(&mut normal, b"{}\n").unwrap();
-        assert_eq!(normal.calls, 1);
     }
 
     #[test]

@@ -90,10 +90,13 @@ mod managed_linker;
 mod materialize;
 mod object_cleanup;
 mod out_dir;
+#[cfg(test)]
+mod pass_failure;
 mod pressure;
 mod proc_macro_identity;
 mod remove_by;
 mod retired;
+mod rotating_log;
 mod rustc;
 mod rustdoc;
 mod scheduler;

@@ -48,6 +48,7 @@ fn inputs_past_the_budget_go_least_recently_used_first() {
             removed_inputs: 2,
             removed_sandboxes: 0,
             removed_bytes: 200,
+            bytes_before: 400,
             remaining_inputs: 2,
             remaining_bytes: 200,
             unlisted: 0,

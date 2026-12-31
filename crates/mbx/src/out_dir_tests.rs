@@ -282,24 +282,28 @@ fn unused_trees_are_collected_by_age_and_used_ones_kept() {
         .unwrap()
         .set_times(std::fs::FileTimes::new().set_modified(long_ago))
         .unwrap();
-    // A staging directory a dead process left is finished off too.
+    // A staging directory a dead process left is finished off too, and counted.
     let staging = root.join(format!("{STAGING_PREFIX}abc-1"));
-    std::fs::create_dir(&staging).unwrap();
-    std::fs::File::options()
-        .read(true)
-        .open(&staging)
-        .ok()
-        .map(|file| file.set_times(std::fs::FileTimes::new().set_modified(long_ago)));
+    write_tree(&staging, &[("generated.rs", b"half")]);
+    crate::filetime_compat::set_file_mtime(
+        &staging,
+        filetime::FileTime::from_system_time(long_ago),
+    )
+    .unwrap();
+    let held = stats(&root).unwrap().remaining_bytes;
 
     let dry = collect(&root, None, Some(Duration::from_secs(24 * 60 * 60)), true).unwrap();
-    assert_eq!(dry.removed_directories, 1);
     assert!(old.exists(), "a dry run removes nothing");
+    assert!(staging.exists(), "a dry run removes nothing");
 
     let outcome = collect(&root, None, Some(Duration::from_secs(24 * 60 * 60)), false).unwrap();
 
-    assert_eq!(outcome.removed_directories, 1);
-    assert_eq!(outcome.removed_bytes, old_bytes);
+    assert_eq!(outcome.removed_directories, 2);
+    assert_eq!(outcome.removed_bytes, old_bytes + 4);
+    assert_eq!(outcome.removed_bytes + outcome.remaining_bytes, held);
     assert_eq!(outcome.remaining_directories, 1);
+    assert_eq!(dry, outcome, "a dry run tells what a collection does");
+    assert!(!staging.exists());
     assert!(!old.exists());
     assert!(!old_marker.exists());
     assert!(recent.exists());

@@ -386,7 +386,7 @@ pub(crate) fn collect(
     disk: Disk,
     backstop_budget: Option<u64>,
 ) -> Result<PruneOutcome> {
-    collect_with_unlink(
+    let outcome = collect_with_unlink(
         root,
         max_bytes,
         max_age,
@@ -394,7 +394,10 @@ pub(crate) fn collect(
         disk,
         backstop_budget,
         unlink_retired_checkout_record,
-    )
+    )?;
+    #[cfg(test)]
+    crate::pass_failure::check("incremental")?;
+    Ok(outcome)
 }
 
 fn collect_with_unlink(

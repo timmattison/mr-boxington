@@ -83,6 +83,8 @@ pub(crate) struct PruneOutcome {
     pub removed_sandboxes: u64,
     /// Inputs, sandbox files no input shares, and abandoned transfers.
     pub removed_bytes: u64,
+    /// What [`Self::remaining_bytes`] counts, before anything was removed.
+    pub bytes_before: u64,
     pub remaining_inputs: u64,
     /// Inputs and transfers still in progress.
     pub remaining_bytes: u64,
@@ -97,7 +99,8 @@ impl PruneOutcome {
     }
 
     /// Add a later collection of the same store: removals add up, and what
-    /// remains is what the later one left.
+    /// remains is what the later one left. What was there before is what the
+    /// first one found.
     pub(crate) fn add(&mut self, later: &Self) {
         self.removed_inputs = self.removed_inputs.saturating_add(later.removed_inputs);
         self.removed_sandboxes = self
@@ -205,6 +208,8 @@ fn walk(
             remaining_bytes = remaining_bytes.saturating_add(bytes);
         }
     }
+    // The walk removed only transfers so far, which count too.
+    outcome.bytes_before = remaining_bytes.saturating_add(outcome.removed_bytes);
     inputs.sort_by_key(|input| std::cmp::Reverse(input.0));
     let mut remaining_inputs = inputs.len() as u64;
     for (unused, path, bytes, id) in &inputs {

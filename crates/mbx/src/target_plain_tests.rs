@@ -1500,6 +1500,11 @@ fn collection_cleans_a_recorded_plain_target() {
 
     assert_eq!(outcome.removed_units, 1);
     assert!(outcome.removed_unit_bytes > 0);
+    assert_eq!(
+        (outcome.bytes_before, outcome.remaining_bytes),
+        (0, 0),
+        "the size of the managed targets does not count a plain one"
+    );
     assert!(!gone.exists() && present.exists());
 }
 
