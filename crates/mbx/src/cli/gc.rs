@@ -165,11 +165,15 @@ pub(super) fn run(
         }
         Err(error) => {
             log::warn!("learned incremental state was not collected: {error}");
-            let stats = crate::incremental::stats(&config.cache_dir.join("incremental"))
-                .unwrap_or_else(|_| {
-                    accounting_complete = false;
-                    Default::default()
-                });
+            let stats = crate::incremental::stats(&config.cache_dir.join("incremental"));
+            history
+                .classes
+                .incremental
+                .holds(stats.as_ref().ok().map(|stats| stats.bytes));
+            let stats = stats.unwrap_or_else(|_| {
+                accounting_complete = false;
+                Default::default()
+            });
             crate::incremental::PruneOutcome {
                 remaining_directories: stats.directories,
                 remaining_units: stats.units,
@@ -225,11 +229,15 @@ pub(super) fn run(
             .map(|stats| stats.bytes),
         Err(_) => None,
     };
+    if pruned.is_err() {
+        history.classes.targets.holds(projected_target_bytes);
+    }
     let non_store_bytes = projected_target_bytes
         .filter(|_| accounting_complete)
         .map(|bytes| bytes.saturating_add(reserved_bytes));
     let store_budget = store_budget(retention, max_bytes, non_store_bytes);
-    history.store_budget = sweep_history::StoreBudget::new(store_budget);
+    history.store_budget =
+        sweep_history::StoreBudget::new(max_bytes, store_budget, &history.classes);
     // Small and never load-bearing: a swept flight costs at most one
     // compilation that would have been a hit, so it is not part of the
     // budget arithmetic or the dry run's accounting.
@@ -316,7 +324,7 @@ pub(super) fn run(
                 // Before the report, as below: printing to a closed pipe ends
                 // the run, and the targets and private state are already gone.
                 record_free_space(config);
-                history.store_not_swept(stored_bytes(&store));
+                history.classes.action_store.holds(stored_bytes(&store));
                 low_disk.add_to(&mut history);
                 history.record(config, retention);
             }
@@ -1070,20 +1078,16 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
         .extend(build_server_removal_lines(build_server.as_ref(), false));
     sweep.lines.extend(pruned.removals);
     let non_store_bytes = pruned.remaining_bytes.or_else(|| {
-        let target_bytes = target::stats(&config.target.root).ok()?.bytes;
-        let incremental_bytes = crate::incremental::stats(&config.cache_dir.join("incremental"))
-            .ok()?
-            .bytes;
-        let generated_bytes =
-            crate::out_dir::stats(&config.cache_dir.join(crate::out_dir::ROOT))?.remaining_bytes;
-        Some(
-            target_bytes
-                .saturating_add(incremental_bytes)
-                .saturating_add(generated_bytes),
-        )
+        let measured = NonStoreBytes::measure(config)?;
+        let classes = &mut history.classes;
+        classes.targets.holds(Some(measured.targets));
+        classes.incremental.holds(Some(measured.incremental));
+        classes.generated.holds(Some(measured.generated));
+        Some(measured.total())
     });
     let store_budget = store_budget(retention, config.gc.max_bytes, non_store_bytes);
-    history.store_budget = sweep_history::StoreBudget::new(store_budget);
+    history.store_budget =
+        sweep_history::StoreBudget::new(config.gc.max_bytes, store_budget, &history.classes);
     crate::scheduler::prune_flights(&config.cache_dir);
     crate::scheduler::prune_test_history(&config.cache_dir);
     prune_probe_records(config);
@@ -1104,7 +1108,7 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
             // The budget sweep did not measure the store, so measure it here
             // rather than report the empty default as what remains.
             let remaining = stored_bytes(&config.store_dir());
-            history.store_not_swept(remaining);
+            history.classes.action_store.holds(remaining);
             with_stale_compilers(
                 stale,
                 store::GcOutcome {
@@ -2095,17 +2099,36 @@ fn remeasured_non_store_bytes(
     if retention.max_total_bytes.is_none() || low_disk_freed == 0 {
         return before;
     }
-    current_non_store_bytes(config).or(before)
+    NonStoreBytes::measure(config)
+        .map(|measured| measured.total())
+        .or(before)
 }
 
-fn current_non_store_bytes(config: &Config) -> Option<u64> {
-    let target = target::stats(&config.target.root).ok()?.bytes;
-    let incremental = crate::incremental::stats(&config.cache_dir.join("incremental"))
-        .ok()?
-        .bytes;
-    let generated =
-        crate::out_dir::stats(&config.cache_dir.join(crate::out_dir::ROOT))?.remaining_bytes;
-    Some(target.saturating_add(incremental).saturating_add(generated))
+/// The size of each class that `gc.max_total_size` counts beside the store.
+struct NonStoreBytes {
+    targets: u64,
+    incremental: u64,
+    generated: u64,
+}
+
+impl NonStoreBytes {
+    /// `None` when one of them cannot be measured.
+    fn measure(config: &Config) -> Option<Self> {
+        Some(Self {
+            targets: target::stats(&config.target.root).ok()?.bytes,
+            incremental: crate::incremental::stats(&config.cache_dir.join("incremental"))
+                .ok()?
+                .bytes,
+            generated: crate::out_dir::stats(&config.cache_dir.join(crate::out_dir::ROOT))?
+                .remaining_bytes,
+        })
+    }
+
+    fn total(&self) -> u64 {
+        self.targets
+            .saturating_add(self.incremental)
+            .saturating_add(self.generated)
+    }
 }
 
 /// A disk found with less free space than `gc.min_free_size` asks for.

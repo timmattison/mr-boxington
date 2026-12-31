@@ -186,6 +186,12 @@ impl Class {
         }
     }
 
+    /// A pass failed, and `bytes` is what the class holds now, if that can be
+    /// told.
+    pub(super) fn holds(&mut self, bytes: Option<u64>) {
+        self.after_bytes = bytes;
+    }
+
     /// Count a pass over the class, after those already counted.
     pub(super) fn add(&mut self, pass: impl Into<Pass>) {
         let pass = pass.into();
@@ -211,12 +217,36 @@ pub(super) struct Classes {
 /// The size that the collection held the action store to.
 #[derive(Debug, Default, Serialize)]
 pub(super) struct StoreBudget {
+    /// `--max-size`, or else `gc.max_size`.
+    max_bytes: u64,
     applied_bytes: u64,
+    /// What `gc.max_total_size` counts beside the store, when that made
+    /// `applied_bytes` less than `max_bytes`.
+    lowered_by: Option<OtherClasses>,
+}
+
+/// The bytes of each class that shares `gc.max_total_size` with the store.
+/// One that could not be measured is `None`, and leaves no room for the store.
+#[derive(Debug, Serialize)]
+struct OtherClasses {
+    targets: Option<u64>,
+    incremental: Option<u64>,
+    generated: Option<u64>,
 }
 
 impl StoreBudget {
-    pub(super) fn new(applied_bytes: u64) -> Self {
-        Self { applied_bytes }
+    /// The budget that follows from what the other classes hold after their
+    /// first pass, which is what `classes` has counted so far.
+    pub(super) fn new(max_bytes: u64, applied_bytes: u64, classes: &Classes) -> Self {
+        Self {
+            max_bytes,
+            applied_bytes,
+            lowered_by: (applied_bytes < max_bytes).then(|| OtherClasses {
+                targets: classes.targets.after_bytes,
+                incremental: classes.incremental.after_bytes,
+                generated: classes.generated.after_bytes,
+            }),
+        }
     }
 }
 
@@ -292,12 +322,6 @@ impl Collection {
                 .saturating_add(action_store.removed_bytes),
         );
         action_store.add(outcome);
-    }
-
-    /// The sweep of the store failed, and `remaining` is what the store holds,
-    /// if that can be told.
-    pub(super) fn store_not_swept(&mut self, remaining: Option<u64>) {
-        self.classes.action_store.after_bytes = remaining;
     }
 
     /// Append the line of this collection. The caller holds the collector
