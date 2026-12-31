@@ -5654,8 +5654,10 @@ const UNSTABLE_PACKAGE: &str = "stamp";
 
 /// Write a workspace of empty library packages named `members`. When
 /// `UNSTABLE_PACKAGE` is a member, it gets a build script that counts its runs
-/// in `stamp/runs` and writes the time of the run into `OUT_DIR`, as a script
+/// in `target/runs` and writes the time of the run into `OUT_DIR`, as a script
 /// does that compiles in parallel or names its outputs after their directory.
+/// The count is not in the package, because the key of a run holds each file
+/// that the script writes there.
 fn write_unstable_build_script_workspace(directory: &Path, members: &[&str]) {
     let quoted = members
         .iter()
@@ -5682,7 +5684,7 @@ fn write_unstable_build_script_workspace(directory: &Path, members: &[&str]) {
             directory.join(UNSTABLE_PACKAGE).join("build.rs"),
             "use std::{env, fs, path::PathBuf, time::SystemTime};\n\
              fn main() {\n\
-                 let count = PathBuf::from(\"runs\");\n\
+                 let count = PathBuf::from(\"../target/runs\");\n\
                  let runs = fs::read_to_string(&count).ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) + 1;\n\
                  fs::write(count, runs.to_string()).unwrap();\n\
                  let out = PathBuf::from(env::var_os(\"OUT_DIR\").unwrap());\n\
@@ -5706,7 +5708,7 @@ fn a_build_script_with_an_unstable_result_restores_under_a_second_lock_file() {
     let reports = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
     let [main, second, third] = ["main", "second", "third"].map(|name| root.path().join(name));
-    let runs = |checkout: &Path| checkout.join(UNSTABLE_PACKAGE).join("runs");
+    let runs = |checkout: &Path| checkout.join("target/runs");
     let commit = |checkout: &Path, message: &str| {
         fixture_git(checkout, &["add", "--all"]);
         fixture_git(checkout, &["commit", "--quiet", "--message", message]);
@@ -5720,7 +5722,7 @@ fn a_build_script_with_an_unstable_result_restores_under_a_second_lock_file() {
 
     std::fs::create_dir(&main).unwrap();
     fixture_git(&main, &["init", "--quiet", "--initial-branch", "main"]);
-    std::fs::write(main.join(".gitignore"), "target\nruns\n").unwrap();
+    std::fs::write(main.join(".gitignore"), "target\n").unwrap();
     write_unstable_build_script_workspace(&main, &["app"]);
     commit(&main, "app");
 
