@@ -881,7 +881,7 @@ collection of the class failed, because it can remove data before it fails.
 | `started`, `finished` | Times in UTC, in ISO 8601 |
 | `trigger` | `automatic` for a sweep that a build started, `explicit` for `mbx gc` |
 | `flags` | For `mbx gc` only: `max_size` and `rustc_version`, each present when you gave the flag |
-| `settings` | The settings that applied: `gc_max_size`, `gc_max_total_size`, `gc_min_free_size`, `target_max_size`, `gc_incremental_max_size`, and `cache_executables`. A limit that is off is `null` |
+| `settings` | The settings that applied: `gc_max_size`, `gc_max_total_size`, `gc_min_free_size`, `target_max_size`, `gc_incremental_max_size`, and `cache_executables`. A limit that is off is `null`. `gc_min_free_size` is the value for the cache disk, and `short_disks` gives the value for each short disk |
 | `store_budget` | `max_bytes` is `--max-size`, or else `gc.max_size`. `applied_bytes` is what `gc.max_total_size` left of that. When the cache disk is in `short_disks`, the collection can take the action store below `applied_bytes` |
 | `store_budget.lowered_by` | What `targets`, `incremental`, and `generated` held when `gc.max_total_size` made `applied_bytes` less than `max_bytes`, and `null` when it did not. A class here with the size `null` leaves the store no budget |
 | `short_disks` | Each disk that had less free space than `gc.min_free_size` asks for: `path`, `free_bytes`, `min_free_bytes`, and `shortfall_bytes`, as the collection first found it |
