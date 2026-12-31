@@ -1567,15 +1567,12 @@ pub(super) fn prune_targets(
         }
         Err(error) => {
             log::warn!("learned incremental state was not collected: {error}");
-            let remaining = crate::incremental::stats(&config.cache_dir.join("incremental"))
-                .map_or_else(
-                    |_| {
-                        accounting_complete = false;
-                        0
-                    },
-                    |stats| stats.bytes,
-                );
-            (0, remaining)
+            let measured = crate::incremental::stats(&config.cache_dir.join("incremental"))
+                .ok()
+                .map(|stats| stats.bytes);
+            classes.incremental.holds(measured);
+            accounting_complete &= measured.is_some();
+            (0, measured.unwrap_or(0))
         }
     };
     if generated.removed_directories > 0 {
