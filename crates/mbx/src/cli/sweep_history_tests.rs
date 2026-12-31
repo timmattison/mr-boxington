@@ -469,3 +469,89 @@ fn a_short_disk_is_remembered_once_as_it_was_first_found() {
 
     assert_eq!(disks.iter().collect::<Vec<_>>(), [&found[0], &found[2]]);
 }
+
+/// Store a compilation of rustc with one output of `size` bytes, and return the
+/// number and the bytes of the objects that it takes.
+fn store_compilation(store: &Path, arguments: &[&str], size: usize) -> (u64, u64) {
+    use mbx_cache_core::{CacheDirectory, CacheFileNode, LocalActionCache, RemoteActionResult};
+    let mut objects = (0, 0);
+    let mut put = |contents: &[u8]| {
+        let digest = CacheDigest::blake3(contents);
+        LocalCas::new(store).store_bytes(&digest, contents).unwrap();
+        objects = (objects.0 + 1, objects.1 + contents.len() as u64);
+        digest
+    };
+    let output = put(&vec![7; size]);
+    let tree = CacheDirectory {
+        directories: Vec::new(),
+        files: vec![CacheFileNode {
+            digest: output,
+            executable: true,
+            mode: 0o755,
+            name: "output".into(),
+        }],
+        symlinks: Vec::new(),
+        version: 1,
+    };
+    let output_root = put(&serde_json::to_vec(&tree).unwrap());
+    let descriptor = json!({ "kind": "rustc", "arguments": arguments });
+    let action = put(&serde_json::to_vec(&descriptor).unwrap());
+    LocalActionCache::new(store)
+        .store(&RemoteActionResult {
+            version: 1,
+            action,
+            metadata: None,
+            output_root: Some(output_root),
+        })
+        .unwrap();
+    objects
+}
+
+#[test]
+fn a_line_gives_the_executables_that_went_first() {
+    const PROGRAM: [&str; 5] = [
+        "--crate-name",
+        "program",
+        "--crate-type",
+        "bin",
+        "--emit=dep-info,link",
+    ];
+    const LIBRARY: [&str; 5] = [
+        "--crate-name",
+        "library",
+        "--crate-type",
+        "lib",
+        "--emit=dep-info,metadata,link",
+    ];
+    for automatic in [false, true] {
+        for first in [false, true] {
+            for short in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut config = swept_config(directory.path());
+                let store = config.store_dir();
+                let (objects, bytes) = store_compilation(&store, &PROGRAM, 4096);
+                store_compilation(&store, &LIBRARY, 5000);
+                // Either the budget or the short disk takes all of the store.
+                config.gc.max_bytes = if short { u64::MAX } else { 0 };
+                let retention = RetentionSettings {
+                    cache_executables: !first,
+                    evict_executables_first: first,
+                    min_free: always_short().min_free.filter(|_| short),
+                    ..always_short()
+                };
+
+                collect(&config, &retention, automatic);
+
+                assert_eq!(bytes_on_disk(&store), 0);
+                let line = &history(&store)[0];
+                assert_eq!(line["settings"]["cache_executables"], !first);
+                let (count, bytes) = if first { (objects, bytes) } else { (0, 0) };
+                assert_eq!(
+                    line["executables_first"],
+                    json!({ "removed_count": count, "removed_bytes": bytes }),
+                    "automatic={automatic} first={first} short={short}"
+                );
+            }
+        }
+    }
+}
