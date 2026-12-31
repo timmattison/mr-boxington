@@ -2722,6 +2722,10 @@ fn collect(
         .map(|entry| entry.size)
         .sum::<u64>();
 
+    let mut detail = CollectionDetail {
+        bytes_before: live_bytes,
+        ..CollectionDetail::default()
+    };
     let mut outcome = GcOutcome::default();
     let mut kept_export_objects = 0;
     let mut kept_export_bytes = 0;
@@ -2830,6 +2834,8 @@ fn collect(
         live_bytes = evicted.remaining_bytes;
         outcome.removed_objects += evicted.removed_objects;
         outcome.removed_bytes += evicted.removed_bytes;
+        detail.evicted_first_objects = evicted.first_objects;
+        detail.evicted_first_bytes = evicted.first_bytes;
     }
     drop(runs);
 
@@ -2949,7 +2955,7 @@ fn collect(
     outcome.remaining_bytes = live_bytes;
     Ok(FreeSpaceOutcome {
         collected: outcome,
-        detail: CollectionDetail::default(),
+        detail,
         kept_export_objects,
         kept_export_bytes,
         export_run_active: export_run_active && kept_export_objects > 0,
@@ -4126,6 +4132,9 @@ fn remove(path: &Path) -> Result<Removal> {
 struct ObjectEvictions {
     removed_objects: u64,
     removed_bytes: u64,
+    /// The part of the two above that [`EvictionOrder::first`] names.
+    first_objects: u64,
+    first_bytes: u64,
     remaining_bytes: u64,
 }
 
@@ -4224,6 +4233,10 @@ fn evict_objects(
                 live_bytes = live_bytes.saturating_sub(entry.size);
                 outcome.removed_objects += 1;
                 outcome.removed_bytes += entry.size;
+                if order.first.contains(&entry.path) {
+                    outcome.first_objects += 1;
+                    outcome.first_bytes += entry.size;
+                }
             }
             Removal::Missing => live_bytes = live_bytes.saturating_sub(entry.size),
             Removal::Blocked if !is_protected => blocked_unprotected = true,

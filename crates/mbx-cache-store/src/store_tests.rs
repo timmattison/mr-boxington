@@ -2686,6 +2686,7 @@ fn a_blocked_unrooted_object_does_not_cost_a_rooted_one() {
             removed_objects: 1,
             removed_bytes: 10,
             remaining_bytes: 20,
+            ..ObjectEvictions::default()
         },
         "a locked unrooted blob should leave the store over budget before protected objects are evicted"
     );
