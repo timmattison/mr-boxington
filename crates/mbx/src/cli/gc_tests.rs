@@ -213,7 +213,7 @@ fn relief_lowers_a_budget_by_the_shortfall_and_never_raises_it() {
 }
 
 /// A minimum no disk can meet, so every probe finds the disk short.
-fn always_short() -> RetentionSettings {
+pub(super) fn always_short() -> RetentionSettings {
     RetentionSettings {
         target_max_bytes: None,
         target_max_executable_builds: None,
@@ -1563,7 +1563,7 @@ fn leftovers_of_an_interrupted_view_removal_are_reported() {
 
 /// A managed view for `name`, last used at `updated_secs`, holding `files`.
 /// With `gone`, its checkout no longer exists.
-fn low_disk_view(
+pub(super) fn low_disk_view(
     config: &Config,
     root: &Path,
     name: &str,
@@ -2068,7 +2068,12 @@ fn has_outputs(path: &std::path::Path) -> bool {
 
 /// A build-server input of `bytes` bytes under `config`'s cache, last used
 /// `ago`.
-fn build_server_input(config: &Config, name: &str, bytes: usize, ago: Duration) -> PathBuf {
+pub(super) fn build_server_input(
+    config: &Config,
+    name: &str,
+    bytes: usize,
+    ago: Duration,
+) -> PathBuf {
     let state = build_server::state_dir(&config.cache_dir);
     let path = build_server::inputs_dir(&state).join(&name[..2]).join(name);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();

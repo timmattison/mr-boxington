@@ -1,4 +1,6 @@
+use super::gc_tests::{always_short, build_server_input, low_disk_view};
 use super::*;
+use crate::build_server::inputs as build_server;
 use mbx_cache_core::{CacheDigest, LocalCas};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -156,4 +158,140 @@ fn a_dry_run_appends_no_line() {
 
     assert_eq!(bytes_on_disk(&store), 150);
     assert!(!store.join("gc/v1/sweep-history.jsonl").exists());
+}
+
+/// What each class but the action store holds, by its own measurement.
+fn other_classes(config: &Config) -> [(&'static str, u64); 4] {
+    let state = build_server::state_dir(&config.cache_dir);
+    [
+        (
+            "targets",
+            crate::target::stats(&config.target.root).unwrap().bytes,
+        ),
+        (
+            "incremental",
+            crate::incremental::stats(&config.cache_dir.join("incremental"))
+                .unwrap()
+                .bytes,
+        ),
+        (
+            "generated",
+            crate::out_dir::stats(&config.cache_dir.join(crate::out_dir::ROOT))
+                .unwrap()
+                .remaining_bytes,
+        ),
+        (
+            "build_server",
+            build_server::stats(&state).unwrap().remaining_bytes,
+        ),
+    ]
+}
+
+#[test]
+fn a_line_gives_what_each_other_class_lost() {
+    for automatic in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let config = swept_config(directory.path());
+        for (name, updated) in [("older", 1), ("newer", 2)] {
+            low_disk_view(
+                &config,
+                directory.path(),
+                name,
+                updated,
+                &[("artifact", 64)],
+                false,
+            );
+        }
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let checkout =
+            crate::incremental::touch(&config.cache_dir.join("incremental"), &workspace).unwrap();
+        let session = checkout
+            .directory
+            .join("blake3/unit/widget-0abc/s-1-a-finished");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(session.join("dep-graph.bin"), [0; 200]).unwrap();
+        crate::filetime_compat::set_file_mtime(&session, filetime::FileTime::from_unix_time(1, 0))
+            .unwrap();
+        drop(checkout);
+        for name in ["1".repeat(64), "2".repeat(64)] {
+            let tree = config.cache_dir.join(crate::out_dir::ROOT).join(name);
+            std::fs::create_dir_all(&tree).unwrap();
+            std::fs::write(tree.join("generated.rs"), [0; 4]).unwrap();
+        }
+        for (name, hours) in [("aa-oldest", 3), ("bb-older", 2), ("cc-newest", 1)] {
+            build_server_input(&config, name, 100, Duration::from_secs(hours * 60 * 60));
+        }
+        let retention = RetentionSettings {
+            target_max_bytes: Some(64),
+            // A tenth of it is for the generated trees.
+            incremental_max_bytes: Some(40),
+            build_server_max_bytes: Some(150),
+            min_free: None,
+            ..always_short()
+        };
+        let before = other_classes(&config);
+
+        collect(&config, &retention, automatic);
+
+        let after = other_classes(&config);
+        let line = &history(&config.store_dir())[0];
+        for (((class, before), (_, after)), count) in
+            before.into_iter().zip(after).zip([1, 1, 1, 2])
+        {
+            assert!(before > after, "{class} lost something");
+            assert_eq!(
+                line["classes"][class],
+                json!({
+                    "before_bytes": before,
+                    "after_bytes": after,
+                    "removed_count": count,
+                    "removed_bytes": before - after,
+                }),
+                "{class}, automatic={automatic}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_class_that_cannot_be_measured_has_no_size() {
+    for automatic in [false, true] {
+        for class in ["targets", "incremental", "generated"] {
+            let directory = tempfile::tempdir().unwrap();
+            let config = swept_config(directory.path());
+            let broken = match class {
+                "targets" => config.target.root.join("v1"),
+                "incremental" => config.cache_dir.join("incremental"),
+                _ => config.cache_dir.join(crate::out_dir::ROOT),
+            };
+            // A file where a directory is required fails listing on every
+            // platform, including when the tests run with root privileges.
+            std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+            std::fs::write(&broken, b"not a directory").unwrap();
+            let retention = RetentionSettings::default();
+
+            if automatic {
+                run_automatic(&config, &retention).unwrap();
+            } else {
+                let result = gc::run(&config, None, false, false, None, &retention);
+                assert_eq!(result.is_err(), class == "targets");
+            }
+
+            let line = &history(&config.store_dir())[0];
+            for name in ["targets", "incremental", "generated", "build_server"] {
+                let size = if name == class { json!(null) } else { json!(0) };
+                assert_eq!(
+                    line["classes"][name],
+                    json!({
+                        "before_bytes": size,
+                        "after_bytes": size,
+                        "removed_count": 0,
+                        "removed_bytes": 0,
+                    }),
+                    "{name} with broken {class}, automatic={automatic}"
+                );
+            }
+        }
+    }
 }
