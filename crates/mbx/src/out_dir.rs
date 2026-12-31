@@ -995,7 +995,13 @@ pub(crate) fn collect(
     max_age: Option<Duration>,
     dry_run: bool,
 ) -> Result<PruneOutcome> {
-    collect_with(root, max_bytes, max_age, dry_run, retired::sweep, || {})
+    let outcome = collect_with(root, max_bytes, max_age, dry_run, retired::sweep, || {})?;
+    // Not for a dry run, which is how [`stats`] measures.
+    #[cfg(test)]
+    if !dry_run {
+        crate::pass_failure::check("generated")?;
+    }
+    Ok(outcome)
 }
 
 fn collect_with(

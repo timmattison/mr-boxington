@@ -1,5 +1,5 @@
 use super::gc_tests::{always_short, build_server_input, low_disk_view};
-use super::sweep_history::Class;
+use super::sweep_history::{Class, Collection, Trigger};
 use super::*;
 use crate::build_server::inputs as build_server;
 use crate::pass_failure::Failing;
@@ -217,45 +217,48 @@ fn incremental_session(config: &Config, root: &Path, bytes: usize) {
         .unwrap();
 }
 
+/// Something that [`retention_under_other_classes`] removes in each class but
+/// the action store.
+fn fill_other_classes(config: &Config, root: &Path) {
+    for (name, updated) in [("older", 1), ("newer", 2)] {
+        low_disk_view(config, root, name, updated, &[("artifact", 64)], false);
+    }
+    incremental_session(config, root, 200);
+    for name in ["1".repeat(64), "2".repeat(64)] {
+        let tree = config.cache_dir.join(crate::out_dir::ROOT).join(name);
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("generated.rs"), [0; 4]).unwrap();
+    }
+    for (name, hours) in [("aa-oldest", 3), ("bb-older", 2), ("cc-newest", 1)] {
+        build_server_input(config, name, 100, Duration::from_secs(hours * 60 * 60));
+    }
+    // A server that died left it. The size of the class leaves it out.
+    let sandbox =
+        build_server::work_dir(&build_server::state_dir(&config.cache_dir)).join("abandoned");
+    std::fs::create_dir_all(&sandbox).unwrap();
+    std::fs::write(sandbox.join("source.rs"), [0; 50]).unwrap();
+    crate::filetime_compat::set_file_mtime(&sandbox, filetime::FileTime::from_unix_time(1, 0))
+        .unwrap();
+}
+
+fn retention_under_other_classes() -> RetentionSettings {
+    RetentionSettings {
+        target_max_bytes: Some(64),
+        // A tenth of it is for the generated trees.
+        incremental_max_bytes: Some(40),
+        build_server_max_bytes: Some(150),
+        min_free: None,
+        ..always_short()
+    }
+}
+
 #[test]
 fn a_line_gives_what_each_other_class_lost() {
     for automatic in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let config = swept_config(directory.path());
-        for (name, updated) in [("older", 1), ("newer", 2)] {
-            low_disk_view(
-                &config,
-                directory.path(),
-                name,
-                updated,
-                &[("artifact", 64)],
-                false,
-            );
-        }
-        incremental_session(&config, directory.path(), 200);
-        for name in ["1".repeat(64), "2".repeat(64)] {
-            let tree = config.cache_dir.join(crate::out_dir::ROOT).join(name);
-            std::fs::create_dir_all(&tree).unwrap();
-            std::fs::write(tree.join("generated.rs"), [0; 4]).unwrap();
-        }
-        for (name, hours) in [("aa-oldest", 3), ("bb-older", 2), ("cc-newest", 1)] {
-            build_server_input(&config, name, 100, Duration::from_secs(hours * 60 * 60));
-        }
-        // A server that died left it. The size of the class leaves it out.
-        let sandbox =
-            build_server::work_dir(&build_server::state_dir(&config.cache_dir)).join("abandoned");
-        std::fs::create_dir_all(&sandbox).unwrap();
-        std::fs::write(sandbox.join("source.rs"), [0; 50]).unwrap();
-        crate::filetime_compat::set_file_mtime(&sandbox, filetime::FileTime::from_unix_time(1, 0))
-            .unwrap();
-        let retention = RetentionSettings {
-            target_max_bytes: Some(64),
-            // A tenth of it is for the generated trees.
-            incremental_max_bytes: Some(40),
-            build_server_max_bytes: Some(150),
-            min_free: None,
-            ..always_short()
-        };
+        fill_other_classes(&config, directory.path());
+        let retention = retention_under_other_classes();
         let before = other_classes(&config);
 
         collect(&config, &retention, automatic);
@@ -332,14 +335,16 @@ fn a_class_that_cannot_be_measured_has_no_size() {
                 "build_server",
                 "action_store",
             ] {
-                let size = if name == class { json!(null) } else { json!(0) };
+                // A pass over a class that cannot be listed fails, and what
+                // it removed before that is not known.
+                let value = if name == class { json!(null) } else { json!(0) };
                 assert_eq!(
                     line["classes"][name],
                     json!({
-                        "before_bytes": size,
-                        "after_bytes": size,
-                        "removed_count": 0,
-                        "removed_bytes": 0,
+                        "before_bytes": value,
+                        "after_bytes": value,
+                        "removed_count": value,
+                        "removed_bytes": value,
                     }),
                     "{name} with broken {class}, automatic={automatic}"
                 );
@@ -787,4 +792,180 @@ fn a_history_that_cannot_be_opened_changes_nothing_else() {
         assert!(left[0] <= 100, "automatic={automatic}: {left:?}");
         assert_eq!(left[0], left[1], "automatic={automatic}");
     }
+}
+
+/// What a line says of a class after a pass over it failed. The pass can have
+/// removed things before that, thus its removals are not known.
+fn failed_class(before: Value, after: Value) -> Value {
+    json!({
+        "before_bytes": before,
+        "after_bytes": after,
+        "removed_count": null,
+        "removed_bytes": null,
+    })
+}
+
+// Only Linux refuses to unlink a directory with `EISDIR`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_pass_that_fails_after_an_eviction_has_unknown_removals() {
+    for automatic in [false, true] {
+        for short in [false, true] {
+            let case = format!("automatic={automatic} short={short}");
+            let directory = tempfile::tempdir().unwrap();
+            let mut config = swept_config(directory.path());
+            config.gc.max_bytes = 100;
+            let store = config.store_dir();
+            store_objects(&store, &[90, 60, 30]);
+            // The sweep removes old event streams after its evictions, and
+            // cannot remove this one.
+            std::fs::create_dir_all(store.join("sessions/v1/stuck.jsonl")).unwrap();
+            let retention = RetentionSettings {
+                events_max_sessions: Some(0),
+                min_free: always_short().min_free.filter(|_| short),
+                ..always_short()
+            };
+
+            collect_with_failures(&config, &retention, automatic);
+
+            let left = bytes_on_disk(&store);
+            assert!(left < 180, "{case}: nothing was evicted");
+            let line = &history(&store)[0];
+            assert_eq!(
+                line["classes"]["action_store"],
+                failed_class(json!(null), json!(left)),
+                "{case}"
+            );
+            assert_eq!(
+                line["executables_first"],
+                json!({ "removed_count": null, "removed_bytes": null }),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_failed_pass_over_compiler_versions_leaves_the_removals_unknown() {
+    for automatic in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = swept_config(directory.path());
+        config.gc.max_bytes = u64::MAX;
+        let store = config.store_dir();
+        store_objects(&store, &[90]);
+        // Only the pass over compiler versions reads the export groups while
+        // the store is below its budget.
+        std::fs::create_dir_all(store.join("build-receipts/v1")).unwrap();
+        std::fs::write(store.join("build-receipts/v1/groups"), b"not a directory").unwrap();
+        let retention = RetentionSettings {
+            rustc_max_age: Some(Duration::from_secs(86_400)),
+            min_free: None,
+            ..always_short()
+        };
+
+        collect(&config, &retention, automatic);
+
+        let line = &history(&store)[0];
+        assert_eq!(
+            line["classes"]["action_store"],
+            failed_class(json!(null), json!(90)),
+            "automatic={automatic}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_pass_over_another_class_has_unknown_removals() {
+    for automatic in [false, true] {
+        for failing in ["targets", "incremental", "generated"] {
+            let directory = tempfile::tempdir().unwrap();
+            let config = swept_config(directory.path());
+            fill_other_classes(&config, directory.path());
+            let retention = retention_under_other_classes();
+            let before = other_classes(&config);
+            let _failing = Failing::collections_of(failing);
+
+            if failing == "targets" {
+                collect_with_failures(&config, &retention, automatic);
+            } else {
+                collect(&config, &retention, automatic);
+            }
+
+            let after = other_classes(&config);
+            let line = &history(&config.store_dir())[0];
+            for (((class, before), (_, after)), (count, uncounted)) in before
+                .into_iter()
+                .zip(after)
+                .zip([(1, 0), (1, 0), (1, 0), (3, 50)])
+            {
+                assert!(before > after, "{class} lost something");
+                let expected = if class == failing {
+                    failed_class(json!(null), json!(after))
+                } else {
+                    json!({
+                        "before_bytes": before,
+                        "after_bytes": after,
+                        "removed_count": count,
+                        "removed_bytes": before - after + uncounted,
+                    })
+                };
+                assert_eq!(
+                    line["classes"][class], expected,
+                    "{class} with failing {failing}, automatic={automatic}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_failed_low_disk_round_measures_its_class_again() {
+    for failing in ["targets", "incremental", "generated", "build_server"] {
+        let directory = tempfile::tempdir().unwrap();
+        let config = swept_config(directory.path());
+        let _failing = if failing == "build_server" {
+            // A directory of inputs that cannot be listed fails the round
+            // without the hook.
+            break_class(&config, failing);
+            std::fs::create_dir_all(build_server::work_dir(&build_server::state_dir(
+                &config.cache_dir,
+            )))
+            .unwrap();
+            None
+        } else {
+            fill_other_classes(&config, directory.path());
+            Some(Failing::collections_of(failing))
+        };
+        let earlier = crate::incremental::PruneOutcome {
+            removed_units: 1,
+            removed_bytes: 100,
+            remaining_bytes: 500,
+            ..Default::default()
+        };
+        let mut history = Collection::start(&config, Trigger::Automatic);
+        history.classes.targets = Class::first(&earlier);
+        history.classes.incremental = Class::first(&earlier);
+        history.classes.generated = Class::first(&earlier);
+        history.classes.build_server = Class::first(&earlier);
+
+        gc::collect_low_disk(&config, &always_short()).add_to(&mut history);
+
+        let held = held_by(&config, failing);
+        assert_eq!(
+            serde_json::to_value(&history.classes).unwrap()[failing],
+            failed_class(json!(600), json!(held)),
+            "{failing}"
+        );
+    }
+}
+
+/// What `class` holds now, or `None` for a build server that cannot be listed.
+fn held_by(config: &Config, class: &str) -> Option<u64> {
+    if class == "build_server" {
+        return build_server::stats(&build_server::state_dir(&config.cache_dir))
+            .map(|stats| stats.remaining_bytes);
+    }
+    other_classes(config)
+        .into_iter()
+        .find_map(|(name, bytes)| (name == class).then_some(bytes))
 }

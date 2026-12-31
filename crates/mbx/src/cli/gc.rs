@@ -2067,7 +2067,7 @@ impl LowDiskCollection {
     }
 
     /// Count this loop in the history, after the collections before it.
-    fn add_to(&self, history: &mut sweep_history::Collection) {
+    pub(super) fn add_to(&self, history: &mut sweep_history::Collection) {
         history.short_disks.note_all(&self.short_disks);
         history.executables_first.add(&self.executables_first);
         let classes = &mut history.classes;
