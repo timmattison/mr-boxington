@@ -203,7 +203,7 @@ pub(crate) struct App {
 
 impl App {
     pub(crate) fn new(store: &Path, limit: usize) -> Self {
-        let walk = StoreWalk::new(|store| crate::store::stats(store).ok());
+        let walk = StoreWalk::new(|store| crate::store::stats(store).ok(), Instant::now);
         Self::with_store_walk(store, limit, walk)
     }
 

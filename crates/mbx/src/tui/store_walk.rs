@@ -4,6 +4,7 @@ use crate::store::StoreStats;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// What the dashboard knows about the totals of the store.
 #[derive(Debug)]
@@ -27,21 +28,38 @@ impl StoreUsage {
 /// Reads the totals of the store at a path, or gives `None` when it cannot.
 type ReadStore = dyn Fn(&Path) -> Option<StoreStats> + Send + Sync;
 
+/// A thread that walks the store.
+type Worker = JoinHandle<Option<StoreStats>>;
+
+/// Tells the time.
+type Clock = dyn Fn() -> Instant + Send + Sync;
+
+/// How long the store rests after a walk that took `walk`.
+fn rest_after(_walk: Duration) -> Duration {
+    Duration::ZERO
+}
+
 /// The walk over every file of the store that finds its totals.
 ///
 /// A large store takes many seconds to walk, so the walk runs on a worker
 /// thread and only [`Self::wait`] waits for it.
 pub(crate) struct StoreWalk {
     read: Arc<ReadStore>,
-    worker: Option<JoinHandle<Option<StoreStats>>>,
+    now: Arc<Clock>,
+    worker: Option<Worker>,
     /// The result of a walk that ended, until [`Self::take`] gives it away.
     ended: Option<StoreUsage>,
 }
 
 impl StoreWalk {
-    pub(crate) fn new(read: impl Fn(&Path) -> Option<StoreStats> + Send + Sync + 'static) -> Self {
+    /// A walk that finds the totals with `read` and tells the time with `now`.
+    pub(crate) fn new(
+        read: impl Fn(&Path) -> Option<StoreStats> + Send + Sync + 'static,
+        now: impl Fn() -> Instant + Send + Sync + 'static,
+    ) -> Self {
         Self {
             read: Arc::new(read),
+            now: Arc::new(now),
             worker: None,
             ended: None,
         }
@@ -50,10 +68,15 @@ impl StoreWalk {
     pub(crate) fn start_if_due(&mut self, store: &Path) {
         let read = Arc::clone(&self.read);
         let store = store.to_path_buf();
-        self.worker = std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("tui-store".into())
-            .spawn(move || read(&store))
-            .ok();
+            .spawn(move || read(&store));
+        self.follow(worker);
+    }
+
+    /// Take over a worker that just started, or that could not start.
+    fn follow(&mut self, worker: std::io::Result<Worker>) {
+        self.worker = worker.ok();
     }
 
     /// Wait for the end of the walk that runs, if one runs.

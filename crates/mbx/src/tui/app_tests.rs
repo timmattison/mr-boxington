@@ -401,3 +401,88 @@ fn a_store_walk_holds_back_neither_the_savings_nor_the_eviction_warning() {
     assert_eq!(app.health.evicted, 30);
     assert!(app.store_usage.totals().is_err(), "the walk is still open");
 }
+
+/// Refresh, and count the walks that this started. Each can end at once.
+fn walks_of_a_refresh(app: &mut App, walks: &HeldWalks) -> usize {
+    app.refresh_store();
+    walks.release(Some(stats(1)));
+    app.wait_for_store();
+    app.tick(50);
+    walks.started()
+}
+
+#[test]
+fn a_refresh_starts_no_second_store_walk_and_none_in_a_pause() {
+    let store = tempfile::tempdir().unwrap();
+    let (walks, walk) = HeldWalks::new();
+    let mut app = App::with_store_walk(store.path(), 50, walk);
+    walks.wait_for_start();
+    app.refresh_store();
+    // One result for the first walk, and one for a second walk if it exists.
+    walks.release(Some(stats(1)));
+    walks.release(Some(stats(1)));
+    app.wait_for_store();
+    app.tick(50);
+    assert_eq!(walks.started(), 0, "the first walk was open at the refresh");
+
+    walks.advance(Duration::from_secs(60));
+    app.toggle_pause();
+    assert_eq!(walks_of_a_refresh(&mut app, &walks), 0);
+    app.toggle_pause();
+    assert_eq!(walks_of_a_refresh(&mut app, &walks), 1);
+}
+
+#[test]
+fn a_store_walk_that_ends_in_a_pause_shows_its_totals() {
+    let store = tempfile::tempdir().unwrap();
+    let (walks, walk) = HeldWalks::new();
+    let mut app = App::with_store_walk(store.path(), 50, walk);
+    app.toggle_pause();
+    walks.release(Some(stats(7)));
+    app.wait_for_store();
+    app.tick(50);
+    assert_eq!(app.store_usage.totals().unwrap().objects, 7);
+}
+
+#[test]
+fn the_next_store_walk_waits_ten_times_the_duration_of_the_last_one() {
+    let store = tempfile::tempdir().unwrap();
+    let (walks, walk) = HeldWalks::new();
+    let mut app = App::with_store_walk(store.path(), 50, walk);
+    walks.advance(Duration::from_secs(10));
+    walks.release(Some(stats(7)));
+    app.wait_for_store();
+    app.tick(50);
+    assert_eq!(walks.started(), 1);
+
+    walks.advance(Duration::from_secs(99));
+    assert_eq!(walks_of_a_refresh(&mut app, &walks), 0);
+    walks.advance(Duration::from_secs(1));
+    assert_eq!(walks_of_a_refresh(&mut app, &walks), 1);
+}
+
+#[test]
+fn a_failed_store_walk_and_a_lost_worker_delay_the_next_walk_too() {
+    for end in [
+        |walks: &HeldWalks| walks.release(None),
+        HeldWalks::lose_worker,
+    ] {
+        let store = tempfile::tempdir().unwrap();
+        let (walks, walk) = HeldWalks::new();
+        let mut app = App::with_store_walk(store.path(), 50, walk);
+        walks.wait_for_start();
+        walks.advance(Duration::from_secs(10));
+        end(&walks);
+        app.wait_for_store();
+        app.tick(50);
+        assert_eq!(
+            app.store_usage.totals().unwrap_err(),
+            "Store usage unavailable"
+        );
+
+        walks.advance(Duration::from_secs(99));
+        assert_eq!(walks_of_a_refresh(&mut app, &walks), 0);
+        walks.advance(Duration::from_secs(1));
+        assert_eq!(walks_of_a_refresh(&mut app, &walks), 1);
+    }
+}
