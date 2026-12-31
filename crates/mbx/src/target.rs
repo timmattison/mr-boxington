@@ -2273,6 +2273,8 @@ pub(crate) fn collect_by(
     if !dry_run {
         prune_unused_locks(root);
     }
+    #[cfg(test)]
+    crate::pass_failure::check("targets")?;
     outcome
 }
 

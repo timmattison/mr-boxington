@@ -143,6 +143,15 @@ fn each_collection_appends_a_line_with_what_it_removed_from_the_store() {
     }
 }
 
+/// [`collect`], for a collection that reports the failure of a part of it.
+fn collect_with_failures(config: &Config, retention: &RetentionSettings, automatic: bool) {
+    if automatic {
+        run_automatic(config, retention).unwrap();
+    } else {
+        assert!(gc::run(config, None, false, false, None, retention).is_err());
+    }
+}
+
 #[test]
 fn a_dry_run_appends_no_line() {
     let directory = tempfile::tempdir().unwrap();
@@ -480,6 +489,34 @@ fn a_failed_collection_does_not_hide_the_size_that_lowered_the_budget() {
             "automatic={automatic}"
         );
         assert_eq!(line["classes"]["incremental"]["after_bytes"], held);
+    }
+}
+
+/// `null` is for a class that mbx could not measure, not for one that no
+/// budget made it measure.
+#[test]
+fn targets_that_were_not_collected_are_measured_without_a_combined_budget() {
+    for automatic in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let config = swept_config(directory.path());
+        low_disk_view(
+            &config,
+            directory.path(),
+            "checkout",
+            1,
+            &[("artifact", 64)],
+            false,
+        );
+        let _failing = Failing::collections_of("targets");
+
+        collect_with_failures(&config, &RetentionSettings::default(), automatic);
+
+        let line = &history(&config.store_dir())[0];
+        assert_eq!(line["settings"]["gc_max_total_size"], json!(null));
+        assert_eq!(
+            line["classes"]["targets"]["after_bytes"], 64,
+            "automatic={automatic}"
+        );
     }
 }
 
