@@ -517,8 +517,12 @@ fn targets_that_were_not_collected_are_measured_without_a_combined_budget() {
             false,
         );
         let _failing = Failing::collections_of("targets");
+        let retention = RetentionSettings {
+            min_free: None,
+            ..always_short()
+        };
 
-        collect_with_failures(&config, &RetentionSettings::default(), automatic);
+        collect_with_failures(&config, &retention, automatic);
 
         let line = &history(&config.store_dir())[0];
         assert_eq!(line["settings"]["gc_max_total_size"], json!(null));

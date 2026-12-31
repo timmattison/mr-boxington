@@ -226,9 +226,12 @@ pub(super) fn run(
     }
     let projected_target_bytes = match &pruned {
         Ok(outcome) => Some(outcome.remaining_bytes),
-        Err(_) if retention.max_total_bytes.is_some() => target::stats(&config.target.root)
-            .ok()
-            .map(|stats| stats.bytes),
+        // For the combined budget, and for the history of a real run.
+        Err(_) if retention.max_total_bytes.is_some() || !dry_run => {
+            target::stats(&config.target.root)
+                .ok()
+                .map(|stats| stats.bytes)
+        }
         Err(_) => None,
     };
     if pruned.is_err() {
