@@ -107,6 +107,33 @@ mod tests {
         assert!(rotations > 2, "the previous generation was replaced too");
     }
 
+    /// A full disk can take a part of a line and then not even its newline.
+    #[test]
+    fn a_torn_line_does_not_spoil_the_next_one() {
+        const LIMIT: u64 = 40;
+        let log = RotatingLog {
+            file: "log.jsonl",
+            previous: "log.jsonl.1",
+            lock: None,
+            max_bytes: LIMIT,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(log.file);
+        std::fs::write(&path, "{\"line\":1}\n{\"li").unwrap();
+
+        log.append(dir.path(), b"{\"line\":2}\n").unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "{\"line\":1}\n{\"li\n{\"line\":2}\n");
+
+        // What ends a torn line counts toward the limit too.
+        let line = b"{\"line\":3}\n";
+        let torn = LIMIT as usize - 1 - line.len();
+        std::fs::write(&path, "x".repeat(torn)).unwrap();
+        log.append(dir.path(), line).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), line);
+    }
+
     #[test]
     fn short_append_salvages_framing_without_retrying_the_record() {
         #[derive(Default)]
