@@ -486,5 +486,6 @@ fn a_failed_store_walk_and_a_lost_worker_delay_the_next_walk_too() {
         assert_eq!(walks_of_a_refresh(&mut app, &walks), 0);
         walks.advance(Duration::from_secs(1));
         assert_eq!(walks_of_a_refresh(&mut app, &walks), 1);
+        assert_eq!(app.store_usage.totals().unwrap().objects, 1);
     }
 }

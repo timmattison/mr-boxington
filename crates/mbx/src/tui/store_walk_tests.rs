@@ -33,8 +33,8 @@ impl HeldWalks {
                 "the walk must not run on the thread that draws and reads the keys"
             );
             let _ = start.send(());
-            let released = released.lock().unwrap();
-            let result = released.recv_timeout(HANG).ok().flatten();
+            // This statement drops the guard, so a lost worker poisons nothing.
+            let result = released.lock().unwrap().recv_timeout(HANG).ok().flatten();
             result.expect("the test lost this worker")
         };
         let now = Arc::clone(&clock);
