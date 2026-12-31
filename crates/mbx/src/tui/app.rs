@@ -242,6 +242,11 @@ impl App {
     /// Pick up streams that have appeared since the last look, and read what
     /// every known stream has appended.
     pub(crate) fn tick(&mut self, limit: usize) {
+        // Also during a pause: a pause starts no walk, but one that already
+        // runs ends, and the screen must not say that it still reads the store.
+        if let Some(usage) = self.store_walk.take() {
+            self.store_usage = usage;
+        }
         if self.paused {
             return;
         }
@@ -360,9 +365,6 @@ impl App {
             return;
         }
         self.store_walk.start_if_due(&self.store);
-        if let Some(usage) = self.store_walk.take() {
-            self.store_usage = usage;
-        }
         self.savings = crate::savings::read_tally(&self.store);
         self.health.observe_evictions(
             Instant::now(),
