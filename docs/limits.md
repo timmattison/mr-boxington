@@ -315,6 +315,8 @@ benchmark. mbx searches what rustc wrote for them:
 - An optimized test or benchmark is always keyed by its test directory and
   program paths, because the optimizer can hide a path from the search. It is
   shared only between checkouts whose target directories have the same path.
+  mbx stores a test or benchmark only with
+  [`cache_executables`](#test-binaries-and-executables) on.
 
 Two cases are not noticed, and a restored crate can then hold another checkout's
 path:
