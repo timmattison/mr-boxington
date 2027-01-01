@@ -64,6 +64,10 @@ pub(super) struct GcArgs {
     /// trees default to a cap of 10% of the total, at least 10 GiB but never
     /// above the total; managed targets use what remains after them and the
     /// action store, whose share this flag caps.
+    ///
+    /// Without a config file, this flag also removes the record of the limits
+    /// that an earlier config file gave the cache. Later collections without a
+    /// config file then use the default limits.
     #[usage(long, value_name = "SIZE")]
     pub(super) max_size: Option<ByteSize>,
     /// Print a stable machine-readable report.
