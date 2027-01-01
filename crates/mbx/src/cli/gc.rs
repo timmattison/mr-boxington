@@ -65,7 +65,8 @@ pub(super) struct GcArgs {
     /// above the total; managed targets use what remains after them and the
     /// action store, whose share this flag caps.
     ///
-    /// Without a config file, this flag also removes the record of the limits
+    /// Without a config file, and without `MBX_GC_MAX_SIZE` and
+    /// `MBX_GC_MAX_TOTAL_SIZE`, this flag also removes the record of the limits
     /// that an earlier config file gave the cache. Later collections without a
     /// config file then use the default limits.
     #[usage(long, value_name = "SIZE")]

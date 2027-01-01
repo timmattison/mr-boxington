@@ -172,7 +172,8 @@ enum Commands {
     /// because the default limits can be far below yours. To collect with the
     /// default limits again, give `--max-size`: that run also removes the
     /// record. `MBX_GC_MAX_SIZE` and `MBX_GC_MAX_TOTAL_SIZE` also count as
-    /// limits of your own.
+    /// limits of your own: with one of them, `mbx gc` collects, and the record
+    /// stays.
     Gc(gc::GcArgs),
     /// Inspect and manage the local cache.
     ///
