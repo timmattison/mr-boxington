@@ -1355,7 +1355,12 @@ fn start_sweep_log(store: &Path) {
 /// nothing it does walks the cache.
 /// A collector that cannot be started sweeps in this process instead, as
 /// builds always did, so a machine where spawning fails is still collected.
-pub(super) fn schedule_sweep(config: &Config, retention: &RetentionSettings) {
+/// `spawn` is [`spawn_collector`], and a parameter for the tests.
+pub(super) fn schedule_sweep(
+    config: &Config,
+    retention: &RetentionSettings,
+    spawn: &dyn Fn(&Config) -> Result<()>,
+) {
     if !config.gc.auto {
         return;
     }
@@ -1367,7 +1372,7 @@ pub(super) fn schedule_sweep(config: &Config, retention: &RetentionSettings) {
     if !automatic_sweep_is_due(config, retention, refused) {
         return;
     }
-    if let Err(error) = spawn_collector(config) {
+    if let Err(error) = spawn(config) {
         log::debug!("the automatic sweep runs in the foreground: {error:#}");
         if let Err(error) = run_automatic(config, retention) {
             log::warn!("the store was not swept: {error:#}");
@@ -1385,8 +1390,13 @@ pub(super) fn schedule_sweep(config: &Config, retention: &RetentionSettings) {
 /// the shim supplies the real functions and swallows every failure at its
 /// boundary. The collector checks whether a sweep is due under its lock, so
 /// concurrent shims can race here without sweeping in the foreground.
+///
+/// `triggers` are those of the session. `retention` is what this process
+/// loaded, and tells whether the collector would be refused: it gets the same
+/// environment, thus it finds the config file or misses it as this one did.
 pub(crate) fn schedule_sweep_after_compile(
     config: &Config,
+    retention: &RetentionSettings,
     triggers: SweepTriggers,
     disk_space: &dyn Fn(&Path) -> Option<crate::util::DiskSpace>,
     spawn: &dyn Fn(&Config) -> Result<()>,
@@ -1399,6 +1409,7 @@ pub(crate) fn schedule_sweep_after_compile(
     if !store::sweep_is_due(&config.store_dir(), interval) {
         return;
     }
+    let triggers = triggers_unless_refused(config, retention, triggers);
     let cache = disk_space(&config.cache_dir);
     // `None` when the two cannot be compared. A target root that may be a
     // disk of its own is still probed for being short: asking that of one
@@ -1439,7 +1450,7 @@ pub(crate) fn schedule_sweep_after_compile(
 /// one that was: see [`automatic_sweep_is_due`]. The stamp that
 /// [`schedule_sweep_after_compile`] reads does not tell of a refused sweep, so
 /// without this each compilation on a short disk would start a collector.
-pub(crate) fn triggers_unless_refused(
+fn triggers_unless_refused(
     config: &Config,
     retention: &RetentionSettings,
     triggers: SweepTriggers,
@@ -1457,7 +1468,7 @@ pub(crate) fn triggers_unless_refused(
     }
 }
 
-pub(crate) fn spawn_collector(config: &Config) -> Result<()> {
+pub(super) fn spawn_collector(config: &Config) -> Result<()> {
     let executable = std::env::current_exe().wrap_err("failed to locate mbx")?;
     spawn_collector_from(&executable, config)
 }

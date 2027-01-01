@@ -256,11 +256,9 @@ pub(crate) fn check_disk_after_compile() {
     // here would name that crate's disk instead of the session's.
     config.cache_dir = cache_dir.into();
     config.target.root = target_root.into();
-    // The collector gets the environment of this process, and finds the config
-    // file or misses it as this process did.
-    let triggers = crate::cli::triggers_unless_refused(&config, &settings.retention, triggers);
     crate::cli::schedule_sweep_after_compile(
         &config,
+        &settings.retention,
         triggers,
         &crate::util::disk_space,
         &|config| crate::cli::spawn_collector_from(Path::new(&executable), config),

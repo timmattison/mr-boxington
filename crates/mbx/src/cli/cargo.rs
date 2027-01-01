@@ -1,4 +1,4 @@
-use super::gc::{schedule_sweep, take_sweep_report};
+use super::gc::{schedule_sweep, spawn_collector, take_sweep_report};
 use crate::config::{CliSettings, Config, RetentionSettings, SummaryStyle};
 use crate::session::{self, CacheSession};
 use crate::{policy, target};
@@ -1507,7 +1507,7 @@ pub(super) fn account_session(
     }
     // Unconditional, including after a run that built nothing: a sweep that
     // comes due during `cargo build --help` is as due as any other.
-    schedule_sweep(config, retention);
+    schedule_sweep(config, retention, &spawn_collector);
     status
 }
 

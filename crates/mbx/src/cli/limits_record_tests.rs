@@ -7,7 +7,7 @@ use super::sweep_history_tests::{
     swept_config,
 };
 use super::*;
-use crate::config::{LimitsSource, MinFree, SweepTriggers};
+use crate::config::{LimitsSource, MinFree};
 use crate::store;
 use crate::test_disk::TestDisk;
 use serde_json::Value;
@@ -150,31 +150,58 @@ fn a_short_disk_brings_a_refused_sweep_forward_and_growth_does_not() {
     assert_eq!(refused(&config), [true, false]);
 }
 
-/// A refused sweep leaves the stamp that a compiler shim reads, thus without
-/// this each compilation on a short disk would start one more collector.
+/// How many collectors a process with `retention` starts after a compilation,
+/// and after a build. The session of the compilation has the triggers of
+/// `retention`, and finds 10 free bytes on the disk.
+fn collectors_started(config: &Config, retention: &RetentionSettings) -> [u32; 2] {
+    let started = std::cell::Cell::new(0);
+    let spawn = |_: &Config| {
+        started.set(started.get() + 1);
+        Ok(())
+    };
+    let space = crate::util::DiskSpace {
+        total: 1000,
+        available: 10,
+    };
+    let triggers = retention.sweep_triggers();
+    schedule_sweep_after_compile(config, retention, triggers, &|_| Some(space), &spawn);
+    let after_compilation = started.take();
+    schedule_sweep(config, retention, &spawn);
+    [after_compilation, started.take()]
+}
+
+/// A refused sweep leaves the stamp of the sweeps that collect, thus each
+/// compilation on a short disk and each build could start one more collector.
 #[test]
-fn a_compilation_starts_no_collector_after_a_refused_sweep() {
+fn nothing_starts_a_collector_after_a_refused_sweep() {
     let directory = tempfile::tempdir().unwrap();
     let config = sized_store(directory.path());
-    let triggers = SweepTriggers {
-        min_free: Some(MinFree::Bytes(u64::MAX / 2)),
-        max_growth_bytes: Some(1),
+    let short = |retention| RetentionSettings {
+        min_free: always_short().min_free,
+        ..retention
     };
-    let short_only = SweepTriggers {
-        max_growth_bytes: None,
-        ..triggers
-    };
-
-    let here =
-        |retention: &RetentionSettings| triggers_unless_refused(&config, retention, triggers);
-    assert_eq!(here(&configured()), triggers);
-    assert_eq!(here(&unconfigured()), short_only);
+    assert_eq!(collectors_started(&config, &short(unconfigured())), [1, 1]);
 
     run_automatic(&config, &unconfigured()).unwrap();
 
     assert_eq!(refused(&config), [true]);
-    assert_eq!(here(&unconfigured()), SweepTriggers::default());
-    assert_eq!(here(&configured()), triggers);
+    assert_eq!(collectors_started(&config, &short(unconfigured())), [0, 0]);
+    assert_eq!(collectors_started(&config, &short(configured())), [1, 1]);
+}
+
+/// Growth asks for a collection to the limits, and a refused sweep does none.
+#[test]
+fn growth_starts_no_collector_that_would_be_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = sized_store(directory.path());
+    swept(&config.store_dir(), LOW_DISK_INTERVAL * 2, u64::MAX / 2);
+    let grown = |retention| RetentionSettings {
+        max_growth_bytes: Some(1),
+        ..retention
+    };
+
+    assert_eq!(collectors_started(&config, &grown(unconfigured())), [0, 0]);
+    assert_eq!(collectors_started(&config, &grown(configured())), [1, 1]);
 }
 
 #[test]

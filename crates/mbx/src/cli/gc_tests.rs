@@ -309,7 +309,13 @@ fn a_short_disk_claims_a_detached_collector_without_running_one_here() {
         Ok(())
     };
 
-    schedule_sweep_after_compile(&config, short_under(MinFree::Bytes(90)), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        short_under(MinFree::Bytes(90)),
+        &disk,
+        &spawn,
+    );
 
     assert_eq!(spawned.get(), 1);
 }
@@ -331,7 +337,13 @@ fn a_disk_with_room_does_not_start_a_collector() {
         Ok(())
     };
 
-    schedule_sweep_after_compile(&config, short_under(MinFree::Bytes(90)), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        short_under(MinFree::Bytes(90)),
+        &disk,
+        &spawn,
+    );
 
     assert_eq!(spawned.get(), 0);
 }
@@ -359,7 +371,13 @@ fn a_disk_smaller_than_the_default_minimum_is_short_only_when_it_fills() {
         Ok(())
     };
 
-    schedule_sweep_after_compile(&config, short_under(MinFree::ShareOfDisk), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        short_under(MinFree::ShareOfDisk),
+        &disk,
+        &spawn,
+    );
     assert_eq!(
         spawned.get(),
         0,
@@ -367,7 +385,13 @@ fn a_disk_smaller_than_the_default_minimum_is_short_only_when_it_fills() {
     );
 
     available.set(GIB / 2);
-    schedule_sweep_after_compile(&config, short_under(MinFree::ShareOfDisk), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        short_under(MinFree::ShareOfDisk),
+        &disk,
+        &spawn,
+    );
     assert_eq!(
         spawned.get(),
         1,
@@ -394,7 +418,13 @@ fn low_disk_collection_respects_auto_off_and_the_sweep_stamp() {
     };
 
     config.gc.auto = false;
-    schedule_sweep_after_compile(&config, short_under(MinFree::Bytes(90)), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        short_under(MinFree::Bytes(90)),
+        &disk,
+        &spawn,
+    );
     assert_eq!(
         spawned.get(),
         0,
@@ -403,7 +433,13 @@ fn low_disk_collection_respects_auto_off_and_the_sweep_stamp() {
 
     config.gc.auto = true;
     assert!(crate::store::claim_sweep(&config.store_dir(), config.gc.interval).unwrap());
-    schedule_sweep_after_compile(&config, short_under(MinFree::Bytes(90)), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        short_under(MinFree::Bytes(90)),
+        &disk,
+        &spawn,
+    );
     assert_eq!(spawned.get(), 0, "a fresh sweep stamp is not due");
 }
 
@@ -608,10 +644,22 @@ fn a_target_root_that_cannot_be_compared_is_not_measured_as_a_second_disk() {
         Ok(())
     };
 
-    schedule_sweep_after_compile(&config, grown_past_limit(50), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        grown_past_limit(50),
+        &disk,
+        &spawn,
+    );
     assert_eq!(spawned.get(), 0, "30 lost once is within the limit");
 
-    schedule_sweep_after_compile(&config, grown_past_limit(29), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        grown_past_limit(29),
+        &disk,
+        &spawn,
+    );
     assert_eq!(spawned.get(), 1);
 }
 
@@ -635,10 +683,22 @@ fn growth_within_the_limit_waits_for_the_interval() {
         Ok(())
     };
 
-    schedule_sweep_after_compile(&config, grown_past_limit(40), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        grown_past_limit(40),
+        &disk,
+        &spawn,
+    );
     assert_eq!(spawned.get(), 0, "the disk has lost the limit and no more");
 
-    schedule_sweep_after_compile(&config, grown_past_limit(39), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        grown_past_limit(39),
+        &disk,
+        &spawn,
+    );
     assert_eq!(spawned.get(), 1, "one byte past the limit is due");
 }
 
@@ -662,17 +722,35 @@ fn growth_is_not_measured_without_a_limit_or_a_record() {
         Ok(())
     };
 
-    schedule_sweep_after_compile(&config, SweepTriggers::default(), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        SweepTriggers::default(),
+        &disk,
+        &spawn,
+    );
     assert_eq!(spawned.get(), 0, "gc.max_growth_size = none");
 
     // A store last swept by an mbx that recorded no free space.
     std::fs::remove_file(store.join(SWEEP_FREE_SPACE)).unwrap();
-    schedule_sweep_after_compile(&config, grown_past_limit(0), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        grown_past_limit(0),
+        &disk,
+        &spawn,
+    );
     assert_eq!(spawned.get(), 0, "nothing to measure growth from");
 
     config.gc.auto = false;
     swept(&store, Duration::from_secs(600), 100);
-    schedule_sweep_after_compile(&config, grown_past_limit(0), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        grown_past_limit(0),
+        &disk,
+        &spawn,
+    );
     assert_eq!(spawned.get(), 0, "gc.auto = false");
 }
 
@@ -698,11 +776,18 @@ fn growth_past_the_limit_still_waits_out_the_floor() {
     swept(&store, LOW_DISK_INTERVAL - Duration::from_secs(60), 100);
     schedule_sweep_after_compile(
         &config,
+        &RetentionSettings::default(),
         grown_past_limit(40),
         &|_| panic!("the minimum sweep interval has not elapsed"),
         &spawn,
     );
-    schedule_sweep_after_compile(&config, grown_past_limit(40), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        grown_past_limit(40),
+        &disk,
+        &spawn,
+    );
     assert_eq!(
         spawned.get(),
         0,
@@ -710,7 +795,13 @@ fn growth_past_the_limit_still_waits_out_the_floor() {
     );
 
     swept(&store, LOW_DISK_INTERVAL + Duration::from_secs(60), 100);
-    schedule_sweep_after_compile(&config, grown_past_limit(40), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        grown_past_limit(40),
+        &disk,
+        &spawn,
+    );
     assert_eq!(spawned.get(), 1);
 }
 
