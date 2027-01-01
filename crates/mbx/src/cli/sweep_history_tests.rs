@@ -45,16 +45,20 @@ pub(super) fn swept_config(root: &Path) -> Config {
     config
 }
 
-/// Store an object of each size, the first one used the longest ago.
-pub(super) fn store_objects(store: &Path, sizes: &[usize]) {
+/// Store an object of each size, the first one used the longest ago. Returns
+/// the path of each object, in the order of `sizes`.
+pub(super) fn store_objects(store: &Path, sizes: &[usize]) -> Vec<PathBuf> {
     let cas = LocalCas::new(store);
-    for (index, size) in (0_u8..).zip(sizes) {
+    let objects = (0_u8..).zip(sizes).map(|(index, size)| {
         let contents = vec![index; *size];
         let digest = CacheDigest::blake3(&contents);
         cas.store_bytes(&digest, &contents).unwrap();
         let used = filetime::FileTime::from_unix_time(i64::from(index) + 1, 0);
-        crate::filetime_compat::set_file_times(cas.path_for(&digest).unwrap(), used, used).unwrap();
-    }
+        let object = cas.path_for(&digest).unwrap();
+        crate::filetime_compat::set_file_times(&object, used, used).unwrap();
+        object
+    });
+    objects.collect()
 }
 
 /// The automatic sweep of a build, or `mbx gc` with no flag.

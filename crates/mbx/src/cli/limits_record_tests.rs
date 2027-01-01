@@ -32,6 +32,9 @@ fn unconfigured() -> RetentionSettings {
         incremental_max_bytes: Some(0),
         incremental_max_age: Some(Duration::ZERO),
         build_server_max_bytes: Some(0),
+        target_max_executable_builds: Some(0),
+        events_max_age: Some(Duration::ZERO),
+        events_max_sessions: Some(0),
         limits_source: LimitsSource::Defaults {
             looked_for: Some("/tmp/test/mbx/config.toml".into()),
         },
@@ -355,9 +358,50 @@ fn a_record_that_names_no_config_file_refuses_nothing() {
     assert!(refusal_text(&config, None).is_some());
 }
 
-/// Two things of `class` in a cache at `root`, the one used the longest ago
-/// first. Each of them is past the ages of [`unconfigured`].
-fn two_expired(class: &str, config: &Config, root: &Path) -> [PathBuf; 2] {
+/// A unit of the target at `view`: an executable of a version of `dep` that the
+/// lockfile of `workspace` replaced, not used for three days. The executable
+/// limit and the rule for outdated dependencies each remove it.
+fn old_unit(view: &Path, workspace: &Path) -> PathBuf {
+    let unit = view.join("debug/build/dep/old");
+    let fingerprint = unit.join("fingerprint");
+    let executable = unit.join("out/dep.exe");
+    std::fs::create_dir_all(&fingerprint).unwrap();
+    std::fs::create_dir_all(unit.join("out")).unwrap();
+    for (file, contents) in [
+        (view.join("debug/.cargo-lock"), ""),
+        (fingerprint.join("bin-dep"), "0100000000000000"),
+        (fingerprint.join("bin-dep.json"), "{}"),
+        (executable.clone(), "program"),
+        (
+            unit.join("out/dep.d"),
+            "out: /cargo/registry/src/index/dep-1.0.0/src/lib.rs\n",
+        ),
+        (
+            workspace.join("Cargo.lock"),
+            "[[package]]\nname = \"dep\"\nversion = \"2.0.0\"\n",
+        ),
+    ] {
+        std::fs::write(file, contents).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let lockfile = crate::target_outdated::lockfile_digest(workspace).unwrap();
+    crate::target_outdated::record_build(view, &lockfile).unwrap();
+    let old = filetime::FileTime::from_system_time(std::time::SystemTime::now() - 72 * HOUR);
+    crate::filetime_compat::set_file_mtime(view.join(".mbx-built-lockfile"), old).unwrap();
+    // The directory comes last.
+    for file in ["bin-dep", "bin-dep.json", ""] {
+        crate::filetime_compat::set_file_times(fingerprint.join(file), old, old).unwrap();
+    }
+    unit
+}
+
+/// Two things of `class` in a cache at `root`, each one past a limit of
+/// [`unconfigured`]. A short disk takes the first one first.
+fn two_past_a_limit(class: &str, config: &Config, root: &Path) -> [PathBuf; 2] {
     let used = [1_u32, 2];
     match class {
         "incremental" => {
@@ -381,12 +425,30 @@ fn two_expired(class: &str, config: &Config, root: &Path) -> [PathBuf; 2] {
             let ago = crate::build_server::inputs::INPUT_RETENTION + HOUR / used;
             build_server_input(config, &format!("aa-{used}"), 64, ago)
         }),
+        "units of a target" => {
+            let [first, second] = used.map(|used| {
+                let files = [("artifact", 64)];
+                low_disk_view(config, root, &used.to_string(), used.into(), &files, false)
+            });
+            [first, old_unit(&second, &root.join("2"))]
+        }
+        "session streams" => {
+            let store = config.store_dir();
+            let object = store_objects(&store, &[64]).remove(0);
+            let stream = crate::events::session_paths(&store, "100-1-aaaa").events;
+            std::fs::create_dir_all(stream.parent().unwrap()).unwrap();
+            let line = "{\"type\":\"truncated\",\"v\":1,\"ts_ms\":1}\n";
+            std::fs::write(&stream, line).unwrap();
+            let written = filetime::FileTime::from_unix_time(1, 0);
+            crate::filetime_compat::set_file_mtime(&stream, written).unwrap();
+            [object, stream]
+        }
         _ => unreachable!("{class}"),
     }
 }
 
-/// The default ages of a sweep that missed the config file are not those of the
-/// store, thus they remove nothing beside what the disk needs. Nor does a
+/// The default limits of a sweep that missed the config file are not those of
+/// the store, thus they remove nothing beside what the disk needs. Nor does a
 /// checkout that is gone.
 #[test]
 fn a_refused_sweep_of_a_short_disk_takes_only_what_the_disk_needs() {
@@ -396,11 +458,13 @@ fn a_refused_sweep_of_a_short_disk_takes_only_what_the_disk_needs() {
         "generated",
         "targets",
         "targets of gone checkouts",
+        "units of a target",
+        "session streams",
     ];
     let stays = classes.map(|class| {
         let directory = tempfile::tempdir().unwrap();
         let config = sized_store(directory.path());
-        let things = two_expired(class, &config, directory.path());
+        let things = two_past_a_limit(class, &config, directory.path());
         // One byte short until one of the two is gone.
         let _disk = TestDisk::with_available({
             let things = things.clone();
