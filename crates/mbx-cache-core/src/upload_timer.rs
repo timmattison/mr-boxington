@@ -64,6 +64,11 @@ impl UploadTimer {
     ///
     /// It does not cover the response body. The upload client has no read
     /// timeout, so whoever reads one has to bound each piece of it.
+    ///
+    /// Known limit: a piece counts when the connection takes it, not when the
+    /// server reads it. The socket buffers still hold some MiB after the last
+    /// piece, and nothing counts as progress while those drain. A link that
+    /// takes longer than the idle timeout for them fails a healthy upload.
     pub(crate) async fn bound<T>(&self, attempt: impl Future<Output = Result<T>>) -> Result<T> {
         self.progressed();
         let mut attempt = std::pin::pin!(attempt);
