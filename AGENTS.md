@@ -44,6 +44,13 @@ the commit and pull request, then let the release choose the version.
 
 ## Releases
 
+This section and [RELEASING.md](RELEASING.md) describe the releases of
+`jdx/mr-boxington`. The workflows that make them do nothing in the fork
+`timmattison/mr-boxington`. In the fork, a session makes each `v<upstream>-lfl.<N>` tag
+and its archives by hand, but only when the owner of the fork asks for that release, for
+example in an issue. The rule below against a tag or a publication does not apply to
+such a release.
+
 A release is made from one commit of `main` on a branch of its own. Later merges go
 into the next one. [RELEASING.md](RELEASING.md) has the details.
 
