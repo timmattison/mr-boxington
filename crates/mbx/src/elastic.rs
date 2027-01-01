@@ -323,21 +323,56 @@ mod tests {
         assert_eq!(parse_stat_ticks("4242 (cut short) S 17"), None);
     }
 
+    /// A shell that only waits for its child, which keeps a core busy until
+    /// this is dropped.
+    #[cfg(target_os = "linux")]
+    struct BusyTree(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl BusyTree {
+        fn start() -> Self {
+            use std::os::unix::process::CommandExt as _;
+            // The limit ends the loop if this process is killed before it can.
+            // It counts processor time, so the loop outlasts `HANG` however
+            // busy the machine is.
+            let script = "(ulimit -t 120; while :; do :; done); true";
+            Self(
+                std::process::Command::new("sh")
+                    .args(["-c", script])
+                    .process_group(0)
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for BusyTree {
+        fn drop(&mut self) {
+            let group = -i32::try_from(self.0.id()).unwrap();
+            // SAFETY: the shell leads this group and has not been waited for,
+            // so its number cannot belong to another group yet.
+            unsafe { libc::kill(group, libc::SIGKILL) };
+            let _ = self.0.wait();
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn the_cpu_of_a_test_includes_what_it_starts() {
+        const BUSY: Duration = Duration::from_millis(200);
+        const HANG: Duration = Duration::from_secs(60);
         // The busy loop runs in a grandchild, which is what a build a test
         // starts looks like.
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "timeout 1 sh -c 'while :; do :; done'; true"])
-            .spawn()
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(600));
-        let used = tree_cpu(child.id());
-        child.wait().unwrap();
-        assert!(
-            used.is_some_and(|used| used >= Duration::from_millis(200)),
-            "{used:?}"
-        );
+        let tree = BusyTree::start();
+        let started_at = Instant::now();
+        loop {
+            let used = tree_cpu(tree.0.id());
+            if used.is_some_and(|used| used >= BUSY) {
+                break;
+            }
+            assert!(started_at.elapsed() < HANG, "{used:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
