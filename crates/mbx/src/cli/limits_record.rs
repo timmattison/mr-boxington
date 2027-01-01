@@ -80,12 +80,10 @@ impl fmt::Display for Refusal {
                 )?;
                 // The file is `mbx/config.toml` in the config directory, which
                 // Windows does not take from the environment.
-                match self.config_file.ancestors().nth(2) {
-                    Some(directory) if cfg!(not(windows)) => write!(
-                        f,
-                        "run mbx with XDG_CONFIG_HOME=\"{}\".",
-                        directory.display()
-                    )?,
+                match self.config_file.ancestors().nth(2).and_then(shell_word) {
+                    Some(directory) if cfg!(not(windows)) => {
+                        write!(f, "run mbx with XDG_CONFIG_HOME={directory}.")?
+                    }
                     _ => write!(f, "run mbx where it finds that file.")?,
                 }
             }
@@ -98,6 +96,15 @@ impl fmt::Display for Refusal {
             default.replace(' ', "")
         )
     }
+}
+
+/// `path` from the record as one word of a POSIX shell. `None` when the record
+/// has U+FFFD in place of a part that is not valid text, thus not the path.
+fn shell_word(path: &Path) -> Option<String> {
+    let path = path
+        .to_str()
+        .filter(|path| !path.contains(char::REPLACEMENT_CHARACTER))?;
+    Some(format!("'{}'", path.replace('\'', r"'\''")))
 }
 
 /// The config file that the record names, or `None` without a record.

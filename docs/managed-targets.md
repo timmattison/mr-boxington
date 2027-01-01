@@ -832,7 +832,7 @@ default limits in that cache:
 The reason is one line that names the two files and the two solutions:
 
 ```text
-there is no config file at /tmp/test-home/mbx/config.toml, but /home/you/.config/mbx/config.toml set the limits of this store, so nothing was removed for a size or an age. To collect with those limits, run mbx with XDG_CONFIG_HOME="/home/you/.config". To collect with the default limits instead, run `mbx gc --max-size 30.0GiB` in the environment without the config file
+there is no config file at /tmp/test-home/mbx/config.toml, but /home/you/.config/mbx/config.toml set the limits of this store, so nothing was removed for a size or an age. To collect with those limits, run mbx with XDG_CONFIG_HOME='/home/you/.config'. To collect with the default limits instead, run `mbx gc --max-size 30.0GiB` in the environment without the config file
 ```
 
 If you no longer want the limits of that file, run the `mbx gc --max-size`
