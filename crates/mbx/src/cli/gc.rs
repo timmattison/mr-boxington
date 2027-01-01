@@ -1786,6 +1786,8 @@ pub(super) struct LowDiskCollection {
     generated: Option<crate::out_dir::PruneOutcome>,
     pub(super) targets: Option<target::CollectionOutcome>,
     store: Option<store::GcOutcome>,
+    /// What the store held before the first round over it.
+    store_bytes_before: Option<u64>,
     freed_target_bytes: u64,
     short_disks: ShortDisks,
     executables_first: sweep_history::Removed,
@@ -2093,6 +2095,9 @@ fn collect_low_disk_store(
         }
     };
     collection.executables_first.add(&(&swept.detail).into());
+    collection
+        .store_bytes_before
+        .get_or_insert(swept.detail.bytes_before);
     let kept_export_objects = swept.kept_export_objects;
     let kept_export_bytes = swept.kept_export_bytes;
     let export_run_active = swept.export_run_active;
@@ -2201,7 +2206,11 @@ impl LowDiskCollection {
     }
 
     fn add_targets(&mut self, outcome: target::CollectionOutcome) {
-        let mut total = self.targets.take().unwrap_or_default();
+        let Some(total) = &mut self.targets else {
+            // Whole, with what the targets held before the first round.
+            self.targets = Some(outcome);
+            return;
+        };
         total.removed_views = total.removed_views.saturating_add(outcome.removed_views);
         total.removed_bytes = total.removed_bytes.saturating_add(outcome.removed_bytes);
         total.removed_stale_views = total
@@ -2222,7 +2231,6 @@ impl LowDiskCollection {
         total.deleted_files = total.deleted_files.saturating_add(outcome.deleted_files);
         total.remaining_bytes = outcome.remaining_bytes;
         total.remaining_views = outcome.remaining_views;
-        self.targets = Some(total);
     }
 
     /// Count this loop in the history, after the collections before it.
@@ -2243,7 +2251,9 @@ impl LowDiskCollection {
             classes.targets.add(outcome);
         }
         if let Some(outcome) = &self.store {
-            classes.action_store.add(outcome);
+            classes
+                .action_store
+                .add(sweep_history::Pass::from(outcome).over(self.store_bytes_before));
         }
         // After the outcomes: a failed round is the last one of its tier.
         for &(tier, held) in &self.failed {

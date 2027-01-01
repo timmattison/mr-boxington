@@ -914,7 +914,9 @@ left the action store only 40 GiB of a `gc.max_total_size` of 100 GiB:
 
 Each line has these fields. All sizes are in bytes, and a size is `null` when mbx
 could not measure it. `removed_count` and `removed_bytes` are `null` when a
-collection of the class failed, because it can remove data before it fails.
+collection of the class failed, because it can remove data before it fails. On a
+line with `refused`, the two sizes of a class are also `null` when the collection
+did not need that class for free disk space.
 
 | Field | Contents |
 | --- | --- |

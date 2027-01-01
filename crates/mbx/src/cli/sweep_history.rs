@@ -136,9 +136,18 @@ impl Pass {
             remaining_bytes,
         }
     }
+
+    /// This pass, over a class that held `bytes` before it.
+    pub(super) fn over(self, bytes: Option<u64>) -> Self {
+        Self {
+            before_bytes: bytes,
+            ..self
+        }
+    }
 }
 
-/// What the store held before is in its [`store::CollectionDetail`].
+/// What the store held before is in its [`store::CollectionDetail`], thus a
+/// caller gives it to [`Pass::over`].
 impl From<&store::GcOutcome> for Pass {
     fn from(outcome: &store::GcOutcome) -> Self {
         Self {
@@ -226,17 +235,18 @@ pub(super) struct Class {
     after_bytes: Option<u64>,
     #[serde(flatten)]
     removed: Removed,
+    /// Whether a pass is counted. Only the first one finds what the class held
+    /// before the collection.
+    #[serde(skip)]
+    passed: bool,
 }
 
 impl Class {
     /// The first pass over a class.
     pub(super) fn first(pass: impl Into<Pass>) -> Self {
-        let pass = pass.into();
-        Self {
-            before_bytes: pass.before_bytes,
-            after_bytes: pass.remaining_bytes,
-            removed: pass.removed,
-        }
+        let mut class = Self::default();
+        class.add(pass);
+        class
     }
 
     /// The first pass over the inputs of a build server. A machine that never
@@ -268,6 +278,9 @@ impl Class {
     /// Count a pass over the class, after those already counted.
     pub(super) fn add(&mut self, pass: impl Into<Pass>) {
         let pass = pass.into();
+        if !std::mem::replace(&mut self.passed, true) {
+            self.before_bytes = pass.before_bytes;
+        }
         self.removed.add(&pass.removed);
         self.after_bytes = pass.remaining_bytes;
     }
@@ -415,11 +428,11 @@ impl Collection {
     ) {
         let action_store = &mut self.classes.action_store;
         // The compiler versions were gone when the sweep measured the store.
-        action_store.before_bytes = action_store
+        let before = action_store
             .removed
             .removed_bytes
             .map(|removed| detail.bytes_before.saturating_add(removed));
-        action_store.add(outcome);
+        action_store.add(Pass::from(outcome).over(before));
         self.executables_first.add(&detail.into());
     }
 
