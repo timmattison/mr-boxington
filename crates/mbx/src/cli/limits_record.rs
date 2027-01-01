@@ -5,9 +5,11 @@
 //! The store itself says that there is one, for those processes.
 
 use crate::config::{Config, LimitsSource, RetentionSettings};
-use jdx_err::Result;
-use serde::Serialize;
-use std::path::Path;
+use bytesize::ByteSize;
+use jdx_err::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::{Path, PathBuf};
 
 /// Where the record is in the action store.
 const RECORD: &str = "gc/v1/limits.json";
@@ -21,6 +23,94 @@ struct Record<'a> {
     gc_max_size: u64,
     gc_max_total_size: Option<u64>,
     target_max_size: Option<u64>,
+}
+
+/// The part of the record that makes a store a sized one. The limits are for a
+/// person who reads the file.
+#[derive(Deserialize)]
+struct Sized {
+    config_file: PathBuf,
+}
+
+/// Why a collection must not use its limits: they are the defaults, and the
+/// store has a config file that this process did not find.
+///
+/// Its text is one line, and tells what to do about it.
+pub(super) struct Refusal {
+    looked_for: Option<PathBuf>,
+    config_file: PathBuf,
+    default_bytes: u64,
+}
+
+/// `None` when the collection can use its limits: they come from a config
+/// file, or no config file sized the store.
+pub(super) fn refusal(config: &Config, retention: &RetentionSettings) -> Option<Refusal> {
+    let LimitsSource::Defaults { looked_for } = &retention.limits_source else {
+        return None;
+    };
+    // An unreadable record is no record: it must not stop each collection of
+    // a store until someone deletes it.
+    let config_file = read(&config.store_dir())
+        .inspect_err(|error| log::debug!("the limits of the store are not known: {error:#}"))
+        .ok()
+        .flatten()?;
+    Some(Refusal {
+        looked_for: looked_for.clone(),
+        config_file,
+        default_bytes: config.gc.max_bytes,
+    })
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let config_file = self.config_file.display();
+        match &self.looked_for {
+            Some(path) if *path == self.config_file => write!(
+                f,
+                "{config_file} set the limits of this store and is gone, so nothing was removed for a size or an age. To collect with those limits, restore that file."
+            )?,
+            looked_for => {
+                match looked_for {
+                    Some(path) => write!(f, "there is no config file at {}", path.display())?,
+                    None => write!(f, "there is no config directory")?,
+                }
+                write!(
+                    f,
+                    ", but {config_file} set the limits of this store, so nothing was removed for a size or an age. To collect with those limits, "
+                )?;
+                // The file is `mbx/config.toml` in the config directory, which
+                // Windows does not take from the environment.
+                match self.config_file.ancestors().nth(2) {
+                    Some(directory) if cfg!(not(windows)) => write!(
+                        f,
+                        "run mbx with XDG_CONFIG_HOME=\"{}\".",
+                        directory.display()
+                    )?,
+                    _ => write!(f, "run mbx where it finds that file.")?,
+                }
+            }
+        }
+        // `mbx gc` takes a size without the space that `ByteSize` prints.
+        let default = ByteSize::b(self.default_bytes).display().iec().to_string();
+        write!(
+            f,
+            " To collect with the default limits instead, run `mbx gc --max-size {}` in the environment without the config file",
+            default.replace(' ', "")
+        )
+    }
+}
+
+/// The config file that the record names, or `None` without a record.
+fn read(store: &Path) -> Result<Option<PathBuf>> {
+    let path = store.join(RECORD);
+    let record = match std::fs::read(&path) {
+        Ok(record) => record,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).wrap_err_with(|| path.display().to_string()),
+    };
+    let record: Sized =
+        serde_json::from_slice(&record).wrap_err_with(|| path.display().to_string())?;
+    Ok(Some(record.config_file).filter(|path| !path.as_os_str().is_empty()))
 }
 
 /// Bring the record up to date after a collection. The caller holds the

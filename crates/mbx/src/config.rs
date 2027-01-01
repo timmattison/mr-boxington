@@ -1665,6 +1665,32 @@ impl RetentionSettings {
         }
     }
 
+    /// These settings for a collection that only frees disk space: no limit of
+    /// size, age, or number removes anything, and growth brings no sweep
+    /// forward. Each field is written out, so that a new limit gets a decision.
+    pub(crate) fn only_for_free_space(&self) -> Self {
+        Self {
+            target_max_bytes: None,
+            target_max_age: None,
+            target_max_executable_builds: None,
+            target_prune_outdated_dependencies: false,
+            incremental_max_bytes: None,
+            incremental_max_age: None,
+            build_server_max_bytes: None,
+            events_max_age: None,
+            events_max_sessions: None,
+            rustc_max_age: None,
+            max_total_bytes: None,
+            max_growth_bytes: None,
+            // How much space to free, and what to take first for it.
+            min_free: self.min_free,
+            target_precedence: self.target_precedence.clone(),
+            evict_executables_first: self.evict_executables_first,
+            cache_executables: self.cache_executables,
+            limits_source: self.limits_source.clone(),
+        }
+    }
+
     /// The units collection removes from a managed target ahead of their age.
     pub(crate) fn target_early_removal(&self) -> crate::target::EarlyRemoval {
         crate::target::EarlyRemoval {

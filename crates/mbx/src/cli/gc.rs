@@ -217,8 +217,11 @@ pub(super) fn run(
         .filter(|_| accounting_complete)
         .map(|bytes| bytes.saturating_add(reserved_bytes));
     let store_budget = store_budget(retention, max_bytes, non_store_bytes);
-    history.store_budget =
-        sweep_history::StoreBudget::new(max_bytes, store_budget, &history.classes);
+    history.store_budget = Some(sweep_history::StoreBudget::new(
+        max_bytes,
+        store_budget,
+        &history.classes,
+    ));
     // Small and never load-bearing: a swept flight costs at most one
     // compilation that would have been a hit, so it is not part of the
     // budget arithmetic or the dry run's accounting.
@@ -1047,7 +1050,10 @@ pub(super) fn sweep_store(config: &Config, retention: &RetentionSettings) -> Swe
         return Sweep::default();
     }
     start_sweep_log(&store);
-    let sweep = run_sweep_body(config, retention);
+    let sweep = match limits_record::refusal(config, retention) {
+        Some(refusal) => run_refused_sweep_body(config, retention, &refusal),
+        None => run_sweep_body(config, retention),
+    };
     if let Err(error) = store::record_sweep(&store) {
         log::warn!("failed to record the completed sweep: {error}");
     }
@@ -1108,8 +1114,11 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
         Some(measured.total())
     });
     let store_budget = store_budget(retention, config.gc.max_bytes, non_store_bytes);
-    history.store_budget =
-        sweep_history::StoreBudget::new(config.gc.max_bytes, store_budget, &history.classes);
+    history.store_budget = Some(sweep_history::StoreBudget::new(
+        config.gc.max_bytes,
+        store_budget,
+        &history.classes,
+    ));
     crate::scheduler::prune_flights(&config.cache_dir);
     crate::scheduler::prune_test_history(&config.cache_dir);
     prune_probe_records(config);
@@ -1156,10 +1165,7 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
     let low_disk = collect_low_disk(config, retention);
     low_disk.add_to(&mut history);
     let low_disk_freed = low_disk.freed_bytes();
-    let low_store_freed = low_disk
-        .store
-        .as_ref()
-        .map_or(0, |outcome| outcome.removed_bytes);
+    let low_store_freed = low_disk.freed_store_bytes();
     let mut report_outcome = outcome;
     if let Some(low_store) = low_disk.store {
         add_gc_outcome(&mut report_outcome, low_store);
@@ -1192,6 +1198,47 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
     history.record(config, retention);
     limits_record::settle(config, retention);
     sweep
+}
+
+/// The automatic sweep of a process that has only the default limits, for a
+/// store that a config file sized.
+///
+/// The defaults can be far below the limits of that file, and what they remove
+/// must be compiled again. So nothing goes for a size or an age, nor because
+/// its checkout is gone. Only a short disk still takes what it needs: a full
+/// disk stops each build on it, whoever sized the store.
+fn run_refused_sweep_body(
+    config: &Config,
+    retention: &RetentionSettings,
+    refusal: &limits_record::Refusal,
+) -> Sweep {
+    log::warn!("{refusal}");
+    let mut history = sweep_history::Collection::start(config, sweep_history::Trigger::Automatic);
+    history.refuse(refusal);
+    let low_disk = collect_low_disk(config, &retention.only_for_free_space());
+    low_disk.add_to(&mut history);
+    if low_disk.freed_bytes() > 0
+        && let Some(store_bytes) = stored_bytes(&config.store_dir())
+    {
+        record_holdings(
+            config,
+            store_bytes,
+            NonStoreBytes::measure(config).map(|measured| measured.total()),
+            build_server_holding(None, low_disk.build_server.as_ref()),
+        );
+    }
+    warn_if_still_low(config, retention);
+    history.record(config, retention);
+    Sweep {
+        delta: crate::savings::Delta {
+            freed_target_bytes: low_disk.freed_target_bytes,
+            freed_store_bytes: low_disk.freed_store_bytes(),
+            ..crate::savings::Delta::default()
+        },
+        lines: std::iter::once(refusal.to_string())
+            .chain(low_disk.lines)
+            .collect(),
+    }
 }
 
 /// What the action store holds, or `None` when it cannot be measured.
@@ -2130,10 +2177,14 @@ impl LowDiskCollection {
         }
     }
 
-    fn freed_bytes(&self) -> u64 {
+    fn freed_store_bytes(&self) -> u64 {
         self.store
             .as_ref()
             .map_or(0, |outcome| outcome.removed_bytes)
+    }
+
+    fn freed_bytes(&self) -> u64 {
+        self.freed_store_bytes()
             .saturating_add(self.freed_target_bytes)
     }
 }
