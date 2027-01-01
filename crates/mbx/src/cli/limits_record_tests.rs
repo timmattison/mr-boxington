@@ -315,3 +315,37 @@ fn a_refused_sweep_of_a_short_disk_takes_only_what_the_disk_needs() {
 
     assert_eq!(stays, classes.map(|class| (class, [false, true])));
 }
+
+/// Nobody builds in that checkout again, thus its target is the first to go,
+/// also when it was used last and `target.keep` names it.
+#[test]
+fn a_refused_sweep_of_a_short_disk_takes_the_target_of_a_gone_checkout_first() {
+    for keep in [vec![], vec![PathBuf::from("gone")]] {
+        let directory = tempfile::tempdir().unwrap();
+        let config = sized_store(directory.path());
+        let [live, gone] = [("live", 1, false), ("gone", 2, true)].map(|(name, used, gone)| {
+            let files = [("artifact", 64)];
+            low_disk_view(&config, directory.path(), name, used, &files, gone)
+        });
+        let _disk = TestDisk::with_available({
+            let things = [live.clone(), gone.clone()];
+            move || things.iter().filter(|thing| !has_outputs(thing)).count() as u64
+        });
+        let retention = RetentionSettings {
+            min_free: Some(MinFree::Bytes(1)),
+            target_precedence: crate::target::Precedence {
+                keep: keep.clone(),
+                ..Default::default()
+            },
+            ..unconfigured()
+        };
+
+        run_automatic(&config, &retention).unwrap();
+
+        assert_eq!(
+            [live, gone].map(|view| has_outputs(&view)),
+            [true, false],
+            "{keep:?}"
+        );
+    }
+}
