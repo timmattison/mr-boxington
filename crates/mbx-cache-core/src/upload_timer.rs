@@ -64,6 +64,11 @@ impl UploadTimer {
     ///
     /// It does not cover the response body. The upload client has no read
     /// timeout, so whoever reads one has to bound each piece of it.
+    ///
+    /// Known limit: a piece counts when the connection takes it, not when the
+    /// server reads it. The socket buffers still hold some MiB after the last
+    /// piece, and nothing counts as progress while those drain. A link that
+    /// takes longer than the idle timeout for them fails a healthy upload.
     pub(crate) async fn bound<T>(&self, attempt: impl Future<Output = Result<T>>) -> Result<T> {
         self.progressed();
         let mut attempt = std::pin::pin!(attempt);
@@ -96,37 +101,153 @@ pub(crate) async fn diagnostic_chunk(
 
 #[cfg(test)]
 pub(crate) mod test_server {
+    use std::future::Future;
     use std::io::{BufRead, Read, Write};
-    use std::net::TcpStream;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
+    use tokio::time::Instant;
     use url::Url;
 
+    const MIB: usize = 1024 * 1024;
+
+    /// The idle timeout of the tests that move the clock.
+    pub(crate) const IDLE: Duration = Duration::from_secs(60);
+
+    /// How much a paced upload sends. At [`PER_MIB`] it takes 96 seconds of the
+    /// test's clock, which is longer than [`IDLE`].
+    pub(crate) const PACED_BYTES: usize = 16 * MIB;
+
+    /// How far the clock moves for each MiB of a paced upload. The timer cannot
+    /// see the server read what the socket buffers hold, so those must hold
+    /// less than the 10 MiB that [`IDLE`] is worth. They held 5.4 MiB at most.
+    const PER_MIB: Duration = Duration::from_secs(6);
+
+    /// How far the clock moves before each of the four pieces of a receipt.
+    /// Together they take longer than [`IDLE`], and two of them do not.
+    const PER_RECEIPT_PIECE: Duration = Duration::from_secs(25);
+
+    /// The receive buffer of the server, small so that an upload cannot hide
+    /// in the socket buffers. Left alone, it grows to as much as 32 MiB on
+    /// Linux, and the send buffer grows with it.
+    const RECEIVE_BUFFER_BYTES: u32 = 256 * 1024;
+
+    /// How long the server waits for the client in real time. The client's own
+    /// timeouts cannot end a hang, because their clock stands still.
+    const HANG: Duration = Duration::from_secs(120);
+
+    /// The clock of the current test, which only the server moves.
+    ///
+    /// How long the machine takes for an upload then has no effect on what the
+    /// client's timeouts see.
+    #[derive(Clone)]
+    pub(crate) struct TestClock {
+        runtime: tokio::runtime::Handle,
+        started_at: Instant,
+        /// How often the client has run until it had nothing left to do.
+        client_runs: Arc<(Mutex<u64>, Condvar)>,
+    }
+
+    impl TestClock {
+        /// Stop the clock of this test's runtime.
+        pub(crate) fn stop() -> Self {
+            tokio::time::pause();
+            Self {
+                runtime: tokio::runtime::Handle::current(),
+                started_at: Instant::now(),
+                client_runs: Arc::default(),
+            }
+        }
+
+        /// How far the server has moved the clock.
+        pub(crate) fn elapsed(&self) -> Duration {
+            self.started_at.elapsed()
+        }
+
+        /// Run the client side of a test.
+        pub(crate) async fn run<T: Send + 'static>(
+            &self,
+            client: impl Future<Output = T> + Send + 'static,
+        ) -> T {
+            // A runtime with nothing to do moves a stopped clock to its next
+            // timer, and waiting for the server counts as nothing to do. It
+            // does not while a blocking task runs.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let hold = tokio::task::spawn_blocking(move || {
+                let _ = held.recv();
+            });
+            let client_runs = Arc::clone(&self.client_runs);
+            let mut client = Box::pin(client);
+            // A task of its own runs only when something it waits for happens.
+            let result = tokio::spawn(std::future::poll_fn(move |context| {
+                let polled = client.as_mut().poll(context);
+                *client_runs.0.lock().unwrap() += 1;
+                client_runs.1.notify_all();
+                polled
+            }))
+            .await
+            .unwrap();
+            drop(release);
+            hold.await.unwrap();
+            result
+        }
+
+        /// Move the clock on, from the server's thread.
+        fn advance(&self, by: Duration) {
+            self.runtime.block_on(tokio::time::advance(by));
+        }
+
+        /// Do what the client waits for, then wait until it has run.
+        fn until_client_runs(&self, action: impl FnOnce()) {
+            let (runs, changed) = &*self.client_runs;
+            let before = *runs.lock().unwrap();
+            action();
+            let (_runs, waited) = changed
+                .wait_timeout_while(runs.lock().unwrap(), HANG, |runs| *runs == before)
+                .unwrap();
+            assert!(!waited.timed_out(), "the client never took what was sent");
+        }
+    }
+
     /// What the server does with a blob upload.
-    #[derive(Clone, Copy)]
+    #[derive(Clone)]
     pub(crate) enum OnUpload {
-        /// Take it a MiB at a time with this pause between reads, then store it.
-        Pace(Duration),
+        /// Take it, moving the clock on by [`PER_MIB`], then store it.
+        Pace(TestClock),
         /// Stop reading after the headers.
         Stall,
         /// Refuse it with a body that never arrives.
         RejectWithoutBody,
-        /// Store it, then send a pack receipt in pieces with this pause before
-        /// each.
-        DribbleReceipt(Duration),
+        /// Store it, then send a pack receipt in pieces, moving the clock on by
+        /// [`PER_RECEIPT_PIECE`] before each.
+        DribbleReceipt(TestClock),
     }
 
     /// A server that advertises zstd and blob pack uploads and treats every
     /// upload as `on_upload` says.
     pub(crate) fn upload_server(on_upload: OnUpload) -> Url {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = listener();
         let url = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let stream = stream.unwrap();
+                stream.set_read_timeout(Some(HANG)).unwrap();
+                let on_upload = on_upload.clone();
                 std::thread::spawn(move || serve(stream, on_upload));
             }
         });
         url.parse().unwrap()
+    }
+
+    /// A listener whose connections have a receive buffer of
+    /// [`RECEIVE_BUFFER_BYTES`], which has to be set before it listens.
+    fn listener() -> TcpListener {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(RECEIVE_BUFFER_BYTES).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(128).unwrap().into_std().unwrap();
+        listener.set_nonblocking(false).unwrap();
+        listener
     }
 
     fn serve(stream: TcpStream, on_upload: OnUpload) {
@@ -157,25 +278,34 @@ pub(crate) mod test_server {
             )
         } else {
             match on_upload {
-                OnUpload::Pace(pause) => {
-                    take_body(&mut reader, length, pause);
+                OnUpload::Pace(clock) => {
+                    take_body(&mut reader, length, |taken| {
+                        clock.advance(PER_MIB.mul_f64(taken as f64 / MIB as f64));
+                    });
                     if request.starts_with("POST") {
                         ("200 OK", r#"{"created":1,"existing":0}"#.to_string())
                     } else {
                         ("201 Created", String::new())
                     }
                 }
-                OnUpload::DribbleReceipt(pause) => {
-                    take_body(&mut reader, length, Duration::ZERO);
+                OnUpload::DribbleReceipt(clock) => {
+                    take_body(&mut reader, length, |_| {});
                     let receipt = r#"{"created":1,"existing":0}"#;
-                    let _ = write!(
-                        reader.get_mut(),
-                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                        receipt.len()
+                    let mut send = |bytes: &[u8]| {
+                        clock.until_client_runs(|| {
+                            let _ = reader.get_mut().write_all(bytes);
+                        });
+                    };
+                    send(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            receipt.len()
+                        )
+                        .as_bytes(),
                     );
                     for piece in receipt.as_bytes().chunks(receipt.len().div_ceil(4)) {
-                        std::thread::sleep(pause);
-                        let _ = reader.get_mut().write_all(piece);
+                        clock.advance(PER_RECEIPT_PIECE);
+                        send(piece);
                     }
                     return;
                 }
@@ -206,32 +336,30 @@ pub(crate) mod test_server {
         line
     }
 
-    /// Read a request body, chunked when it declared no length, pausing for
-    /// each MiB of it.
-    fn take_body(reader: &mut impl BufRead, length: Option<usize>, pause: Duration) {
+    /// Read a request body, chunked when it declared no length, calling `taken`
+    /// with the size of each piece of it.
+    fn take_body(reader: &mut impl BufRead, length: Option<usize>, mut taken: impl FnMut(usize)) {
         if let Some(length) = length {
-            return take(reader, length, pause);
+            return take(reader, length, &mut taken);
         }
         loop {
             let size = usize::from_str_radix(line(reader).trim(), 16).unwrap();
+            take(reader, size, &mut taken);
             // Each chunk, and the empty last one, ends in CRLF.
-            take(reader, size, Duration::ZERO);
-            take(reader, 2, Duration::ZERO);
+            take(reader, 2, &mut |_| {});
             if size == 0 {
                 break;
             }
-            // Whatever size chunks are, the pause is per MiB.
-            std::thread::sleep(pause.mul_f64(size as f64 / (1024.0 * 1024.0)));
         }
     }
 
-    fn take(reader: &mut impl Read, mut length: usize, pause: Duration) {
-        let mut chunk = vec![0; 1024 * 1024];
+    fn take(reader: &mut impl Read, mut length: usize, taken: &mut impl FnMut(usize)) {
+        let mut piece = vec![0; length.min(64 * 1024)];
         while length > 0 {
-            std::thread::sleep(pause);
-            let next = length.min(chunk.len());
-            reader.read_exact(&mut chunk[..next]).unwrap();
+            let next = length.min(piece.len());
+            reader.read_exact(&mut piece[..next]).unwrap();
             length -= next;
+            taken(next);
         }
     }
 }
