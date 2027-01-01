@@ -59,7 +59,7 @@ impl RotatingLog {
     fn rotate(&self, dir: &Path, path: &Path, line: &[u8]) -> Result<()> {
         let mut lock = self
             .lock
-            .map(|name| fslock::LockFile::open(&dir.join(name)))
+            .map(|name| mbx_cache_core::open_shared_lock(&dir.join(name)))
             .transpose()?;
         let held = match &mut lock {
             Some(lock) => lock.try_lock()?,
