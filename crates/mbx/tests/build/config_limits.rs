@@ -44,6 +44,8 @@ impl SizedStore {
                 .arg("adopt")
                 .arg(&checkout)
                 .env("MBX_CACHE_DIR", path.join("cache"))
+                // With it, mbx does not manage the target of the checkout.
+                .env_remove("CARGO_TARGET_DIR")
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
