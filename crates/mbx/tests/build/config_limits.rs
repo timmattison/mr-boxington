@@ -33,15 +33,7 @@ impl SizedStore {
         }
         std::fs::write(path.join("configured/mbx/config.toml"), CONFIG).unwrap();
 
-        let contents = b"an object of the action store";
-        let digest = CacheDigest::blake3(contents);
-        let object = LocalCas::new(path.join("cache/actions"))
-            .store_bytes(&digest, contents)
-            .unwrap();
-        let mut permissions = std::fs::metadata(&object).unwrap().permissions();
-        permissions.set_mode(0o644);
-        std::fs::set_permissions(&object, permissions).unwrap();
-        grow(&object);
+        let object = store_large_object(&path.join("cache/actions"));
 
         let [live_target, abandoned_target] = ["live", "abandoned"].map(|name| {
             let checkout = path.join(name);
@@ -125,10 +117,17 @@ impl SizedStore {
         [&self.object, &self.live_target, &self.abandoned_target].map(|path| path.exists())
     }
 
-    /// The last line of the history of the collections.
+    /// Each line of the history of the collections, the oldest first.
+    fn collections(&self) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(self.state("sweep-history.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
     fn last_collection(&self) -> serde_json::Value {
-        let history = std::fs::read_to_string(self.state("sweep-history.jsonl")).unwrap();
-        serde_json::from_str(history.lines().last().unwrap()).unwrap()
+        self.collections().pop().unwrap()
     }
 
     /// `text` tells what this process missed, and what to do.
@@ -154,6 +153,18 @@ impl SizedStore {
             .ok()
             .map(|record| serde_json::from_slice(&record).unwrap())
     }
+}
+
+/// Put an object in the action store that is larger than each default limit.
+fn store_large_object(store: &Path) -> PathBuf {
+    let contents = b"an object of the action store";
+    let digest = CacheDigest::blake3(contents);
+    let object = LocalCas::new(store).store_bytes(&digest, contents).unwrap();
+    let mut permissions = std::fs::metadata(&object).unwrap().permissions();
+    permissions.set_mode(0o644);
+    std::fs::set_permissions(&object, permissions).unwrap();
+    grow(&object);
+    object
 }
 
 /// Make the file larger than each default limit, without a use of the disk.
@@ -271,4 +282,108 @@ fn an_automatic_sweep_that_missed_the_config_file_removes_nothing_for_a_limit() 
         report.contains("because the disk was under gc.min_free_size"),
         "{report}"
     );
+}
+
+#[test]
+fn an_explicit_collection_that_missed_the_config_file_removes_nothing_and_fails() {
+    let store = SizedStore::new();
+    assert_success(&store.gc("configured", &[]));
+    store.abandon();
+    let limits = store.limits_record();
+    let short_disk = ("MBX_GC_MIN_FREE_SIZE", "1PiB");
+
+    for (args, settings) in [
+        (&[][..], &[][..]),
+        (&["--dry-run"], &[]),
+        (&["--json"], &[]),
+        (&["--rustc-version", "1.97.1"], &[]),
+        // The command stops before the collection for free disk space too.
+        (&[], &[short_disk]),
+        (&["--dry-run"], &[short_disk]),
+    ] {
+        let collections = store.collections().len();
+
+        let output = store.gc_with("unconfigured", args, settings);
+
+        let case = format!("{args:?} {settings:?}: {output:?}");
+        assert!(!output.status.success(), "{case}");
+        assert!(output.stdout.is_empty(), "{case}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(store.holds(), [true; 3], "{case}");
+        assert_eq!(store.limits_record(), limits, "{case}");
+        let appended = store.collections().split_off(collections);
+        if args.contains(&"--dry-run") {
+            store.assert_refusal(stderr.trim());
+            assert_eq!(appended.len(), 0, "a dry run changes no file: {case}");
+            continue;
+        }
+        assert_eq!(appended.len(), 1, "{case}");
+        assert_eq!(appended[0]["trigger"], "explicit", "{case}");
+        let refused = appended[0]["refused"].as_str().expect("the reason");
+        store.assert_refusal(refused);
+        assert!(stderr.contains(refused), "{case}");
+    }
+}
+
+/// The person who states a size takes the store back from the config file.
+#[test]
+fn a_stated_size_collects_a_sized_store_and_returns_it_to_the_defaults() {
+    let store = SizedStore::new();
+    assert_success(&store.gc("configured", &[]));
+    store.abandon();
+    let refusal = String::from_utf8(store.gc("unconfigured", &[]).stderr).unwrap();
+    let (_, command) = refusal.split_once("`mbx gc ").unwrap();
+    let command = command.split_once('`').unwrap().0;
+    let args = command.split(' ').collect::<Vec<_>>();
+    assert_eq!(args[0], "--max-size");
+
+    assert_success(&store.gc("unconfigured", &[&args[..], &["--dry-run"]].concat()));
+    assert_eq!(store.holds(), [true; 3]);
+    assert!(store.limits_record().is_some(), "a dry run changes no file");
+
+    assert_success(&store.gc("unconfigured", &args));
+    assert_eq!(store.holds(), [false; 3]);
+    assert_eq!(store.limits_record(), None);
+    assert_eq!(store.last_collection().get("refused"), None);
+
+    store_large_object(&store.cache().join("actions"));
+    assert_success(&store.gc("unconfigured", &["--automatic"]));
+    assert_eq!(store.holds(), [false; 3], "the defaults apply again");
+    assert_eq!(store.last_collection().get("refused"), None);
+}
+
+/// A limit in the environment is as much a decision as one in a file.
+#[test]
+fn a_collection_with_a_limit_in_its_environment_collects_a_sized_store() {
+    for (args, limit, holds) in [
+        // The live target is above the default of `target.max_size`.
+        (&[][..], ("MBX_GC_MAX_SIZE", "700GiB"), [true, false, false]),
+        (
+            &["--automatic"],
+            ("MBX_GC_MAX_SIZE", "700GiB"),
+            [true, false, false],
+        ),
+        (
+            &["--automatic"],
+            ("MBX_GC_MAX_TOTAL_SIZE", "1500GiB"),
+            [true, true, false],
+        ),
+        // `none` is a value of this setting.
+        (
+            &["--automatic"],
+            ("MBX_GC_MAX_TOTAL_SIZE", "none"),
+            [false, false, false],
+        ),
+    ] {
+        let store = SizedStore::new();
+        assert_success(&store.gc("configured", &[]));
+        store.abandon();
+        let limits = store.limits_record();
+
+        assert_success(&store.gc_with("unconfigured", args, &[limit]));
+
+        assert_eq!(store.holds(), holds, "{args:?} {limit:?}");
+        assert_eq!(store.last_collection().get("refused"), None);
+        assert_eq!(store.limits_record(), limits, "{args:?} {limit:?}");
+    }
 }
