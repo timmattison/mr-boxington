@@ -1566,11 +1566,16 @@ pub(crate) struct RetentionSettings {
     /// Whether collection removes units of dependency versions a managed
     /// target's lockfile no longer lists ahead of `target_max_age`.
     pub target_prune_outdated_dependencies: bool,
+    /// Whether each collection removes the managed targets of checkouts that
+    /// are gone. If not, they go only for a size limit.
+    pub target_prune_abandoned: bool,
     pub incremental_max_bytes: Option<u64>,
     pub incremental_max_age: Option<Duration>,
     /// What a build server may keep of the inputs other machines send it;
     /// `None` keeps them until they age out.
     pub build_server_max_bytes: Option<u64>,
+    /// How long a build server keeps an input that nothing uses.
+    pub build_server_max_age: Option<Duration>,
     pub events_max_age: Option<Duration>,
     pub events_max_sessions: Option<usize>,
     /// Age past which a compiler version's cached results are collected;
@@ -1668,18 +1673,21 @@ impl RetentionSettings {
         }
     }
 
-    /// These settings for a collection that only frees disk space: no limit of
-    /// size, age, or number removes anything, and growth brings no sweep
-    /// forward. Each field is written out, so that a new limit gets a decision.
+    /// These settings for a collection that only frees disk space: nothing
+    /// goes for a limit of size, age, or number, nor because its checkout is
+    /// gone, and growth brings no sweep forward. Each field is written out, so
+    /// that a new limit gets a decision.
     pub(crate) fn only_for_free_space(&self) -> Self {
         Self {
             target_max_bytes: None,
             target_max_age: None,
             target_max_executable_builds: None,
             target_prune_outdated_dependencies: false,
+            target_prune_abandoned: false,
             incremental_max_bytes: None,
             incremental_max_age: None,
             build_server_max_bytes: None,
+            build_server_max_age: None,
             events_max_age: None,
             events_max_sessions: None,
             rustc_max_age: None,
@@ -1694,11 +1702,12 @@ impl RetentionSettings {
         }
     }
 
-    /// The units collection removes from a managed target ahead of their age.
+    /// What collection removes from the managed targets ahead of their limits.
     pub(crate) fn target_early_removal(&self) -> crate::target::EarlyRemoval {
         crate::target::EarlyRemoval {
             max_executable_builds: self.target_max_executable_builds,
             outdated_dependencies: self.target_prune_outdated_dependencies,
+            abandoned_targets: self.target_prune_abandoned,
         }
     }
 }
@@ -1909,9 +1918,11 @@ impl Default for RetentionSettings {
             target_max_age: Some(DEFAULT_TARGET_MAX_AGE),
             target_max_executable_builds: Some(DEFAULT_MAX_EXECUTABLE_BUILDS),
             target_prune_outdated_dependencies: true,
+            target_prune_abandoned: true,
             incremental_max_bytes: Some(INCREMENTAL_BUDGET.fallback),
             incremental_max_age: Some(DEFAULT_TARGET_MAX_AGE),
             build_server_max_bytes: Some(BUILD_SERVER_BUDGET.fallback),
+            build_server_max_age: Some(crate::build_server::inputs::INPUT_RETENTION),
             events_max_age: crate::store::SessionRetention::default().max_age,
             events_max_sessions: crate::store::SessionRetention::default().max_sessions,
             rustc_max_age: None,
@@ -2156,6 +2167,7 @@ impl Config {
             )
             .wrap_err(Invalid("target.max_executable_builds"))?,
             target_prune_outdated_dependencies: raw.target.prune_outdated_dependencies,
+            target_prune_abandoned: true,
             incremental_max_bytes: incremental_budget.unwrap_or_else(|| {
                 Some(total_budget.map_or_else(
                     || INCREMENTAL_BUDGET.resolve(store_disk),
@@ -2173,6 +2185,7 @@ impl Config {
                 };
                 Some(BUILD_SERVER_BUDGET.resolve(disk))
             }),
+            build_server_max_age: Some(crate::build_server::inputs::INPUT_RETENTION),
             events_max_age: parse_optional_duration(&raw.gc.events_max_age)
                 .wrap_err(Invalid("gc.events_max_age"))?,
             events_max_sessions: if is_no_limit(&raw.gc.events_max_sessions) {

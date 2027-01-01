@@ -2517,6 +2517,7 @@ fn collection_removes_a_replaced_dependency_version_after_a_successful_build() {
             EarlyRemoval {
                 max_executable_builds: None,
                 outdated_dependencies: true,
+                abandoned_targets: true,
             },
             &Precedence::default(),
             RunningPrograms::Spare,

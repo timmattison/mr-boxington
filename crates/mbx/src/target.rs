@@ -2222,14 +2222,17 @@ fn refused_while_open(error: &std::io::Error) -> bool {
     cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 
-/// Which units collection removes ahead of `target.max_age` from a target that
-/// stays.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// What collection removes ahead of `target.max_age` and of the size limit:
+/// units of a target that stays, and whole targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EarlyRemoval {
     /// Builds of each executable to keep; `None` keeps all of them.
     pub max_executable_builds: Option<usize>,
     /// Remove units of dependency versions the lockfile no longer lists.
     pub outdated_dependencies: bool,
+    /// Remove the targets of checkouts that are gone. If not, they go only for
+    /// the size limit.
+    pub abandoned_targets: bool,
 }
 
 impl From<Option<usize>> for EarlyRemoval {
@@ -2237,13 +2240,13 @@ impl From<Option<usize>> for EarlyRemoval {
         Self {
             max_executable_builds,
             outdated_dependencies: false,
+            abandoned_targets: true,
         }
     }
 }
 
 /// [`collect`], keeping the checkouts `precedence` keeps and taking the ones
-/// it evicts first ahead of the rest, and removing from a target that stays
-/// the units `early` selects.
+/// it evicts first ahead of the rest, and removing what `early` selects.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_by(
     root: &Path,
@@ -2610,7 +2613,7 @@ fn collect_with(
     let mut remaining = ledger.total();
     let mut selected = HashSet::new();
     for (record_path, _, updated, files, live, standing, _, _, _) in &entries {
-        if !live || expired(*updated, *standing) {
+        if (!live && early.abandoned_targets) || expired(*updated, *standing) {
             selected.insert(record_path.clone());
             if let Some(projection) = &mut projection {
                 remaining = remaining.saturating_sub(projection.release(files).logical);

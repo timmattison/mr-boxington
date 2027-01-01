@@ -544,7 +544,8 @@ pub(super) fn collect_build_server(
     max_bytes: Option<u64>,
     dry_run: bool,
 ) -> Option<build_server::PruneOutcome> {
-    collect_build_server_with(config, dry_run, |_| max_bytes)
+    let max_age = Some(build_server::INPUT_RETENTION);
+    collect_build_server_with(config, max_age, dry_run, |_| max_bytes)
 }
 
 /// What build-server inputs to record for other accounts: the size the last
@@ -560,7 +561,7 @@ pub(super) fn build_server_holding(
         .map(|outcome| outcome.remaining_bytes)
 }
 
-/// Collect what this machine keeps as a build server: inputs past their age
+/// Collect what this machine keeps as a build server: inputs past `max_age`
 /// or the size `limit` gives, least recently used first, and sandboxes that
 /// processes which died left. `None` on a machine that has never served.
 ///
@@ -570,6 +571,7 @@ pub(super) fn build_server_holding(
 /// is logged and counts as nothing freed.
 fn collect_build_server_with(
     config: &Config,
+    max_age: Option<Duration>,
     dry_run: bool,
     limit: impl FnOnce(&Path) -> Option<u64>,
 ) -> Option<build_server::PruneOutcome> {
@@ -583,12 +585,7 @@ fn collect_build_server_with(
         Some(build_server::lock(&state, true)?)
     };
     let max_bytes = limit(&state);
-    match build_server::collect(
-        &state,
-        max_bytes,
-        Some(build_server::INPUT_RETENTION),
-        dry_run,
-    ) {
+    match build_server::collect(&state, max_bytes, max_age, dry_run) {
         Ok(outcome) => {
             if outcome.unlisted > 0 {
                 log::warn!(
@@ -1845,7 +1842,7 @@ fn collect_low_disk_tier(
         collection.short_disks.note(&disk);
         let progressed = match tier {
             LowDiskTier::BuildServer => {
-                collect_low_disk_build_server(config, shortfall, collection)
+                collect_low_disk_build_server(config, retention, shortfall, collection)
             }
             LowDiskTier::Incremental => {
                 collect_low_disk_incremental(config, retention, shortfall, collection)
@@ -1880,6 +1877,7 @@ fn low_disk_for_tier(
 
 fn collect_low_disk_build_server(
     config: &Config,
+    retention: &RetentionSettings,
     shortfall: u64,
     collection: &mut LowDiskCollection,
 ) -> bool {
@@ -1888,7 +1886,8 @@ fn collect_low_disk_build_server(
         return false;
     }
     let mut measured = true;
-    let Some(outcome) = collect_build_server_with(config, false, |state| {
+    let max_age = retention.build_server_max_age;
+    let Some(outcome) = collect_build_server_with(config, max_age, false, |state| {
         let usage = build_server::listable(state).map(|stats| stats.remaining_bytes);
         measured = usage.is_some();
         // Unmeasured, take nothing: collecting to zero would take everything.
@@ -2590,7 +2589,7 @@ fn collect_build_server_first(
     short: &mut ShortDisks,
 ) -> Option<build_server::PruneOutcome> {
     let mut collect = || {
-        collect_build_server_with(config, dry_run, |_| {
+        collect_build_server_with(config, retention.build_server_max_age, dry_run, |_| {
             build_server_limit(config, retention, short)
         })
     };
