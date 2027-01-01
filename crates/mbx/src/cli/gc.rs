@@ -117,13 +117,23 @@ pub(super) fn run(
     if !dry_run {
         collector.lock()?;
     }
-    let mut history = sweep_history::Collection::start(
-        config,
-        sweep_history::Trigger::Explicit(sweep_history::Flags {
-            max_size,
-            rustc_version: selection.release.clone(),
-        }),
-    );
+    let trigger = sweep_history::Trigger::Explicit(sweep_history::Flags {
+        max_size,
+        rustc_version: selection.release.clone(),
+    });
+    // Before each collector, the one for a short disk included: a person is
+    // here to read why, and to run the command that they meant.
+    if max_size.is_none()
+        && let Some(refusal) = limits_record::refusal(config, retention)
+    {
+        if !dry_run {
+            let mut history = sweep_history::Collection::start(config, trigger);
+            history.refuse(&refusal);
+            history.record(config, retention);
+        }
+        jdx_err::bail!("{refusal}");
+    }
+    let mut history = sweep_history::Collection::start(config, trigger);
     // Outside every combined budget: what a build server keeps for other
     // machines is held to its own. First, so the limits below see the disk
     // it gave back.
@@ -379,7 +389,11 @@ pub(super) fn run(
         // early with everything else already removed.
         record_free_space(config);
         history.record(config, retention);
-        limits_record::settle(config, retention);
+        if max_size.is_some() {
+            limits_record::settle_after_stated_size(config, retention);
+        } else {
+            limits_record::settle(config, retention);
+        }
     }
     let final_non_store_bytes =
         remeasured_non_store_bytes(config, retention, non_store_bytes, low_disk_freed);

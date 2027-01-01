@@ -1604,6 +1604,9 @@ pub(crate) struct RetentionSettings {
 pub(crate) enum LimitsSource {
     /// The global config file at this path, also when it sets no limit.
     File(PathBuf),
+    /// There was no config file, but the environment sets the limit of the
+    /// action store or of the whole cache.
+    Environment,
     /// The defaults, because there was no config file.
     Defaults {
         /// Where the file was not, or `None` without a config directory.
@@ -2030,7 +2033,7 @@ impl Config {
         let (config, mut settings) =
             Self::from_raw_measuring(raw, measure_disk, measure_memory, measure_cpus)?;
         settings.removed_incremental_cap = removed_incremental_cap;
-        settings.retention.limits_source = limits_source(file);
+        settings.retention.limits_source = limits_source(file, &resolved);
         settings.retired_seed_setting =
             resolved
                 .origin_key("seed_incremental")
@@ -2839,9 +2842,17 @@ impl std::fmt::Display for Invalid {
 }
 
 /// Where the limits come from, after the layers were read.
-fn limits_source(file: Option<&GlobalFile>) -> LimitsSource {
+fn limits_source(file: Option<&GlobalFile>, resolved: &usage_config::Resolved) -> LimitsSource {
+    let from_environment = |setting| {
+        resolved
+            .origin_key(setting)
+            .is_some_and(|origin| origin.kind == usage_config::SourceKind::ENV)
+    };
     match file {
         Some(file) if file.found() => LimitsSource::File(file.path.clone()),
+        _ if from_environment("gc.max_size") || from_environment("gc.max_total_size") => {
+            LimitsSource::Environment
+        }
         _ => LimitsSource::Defaults {
             looked_for: file.map(|file| file.path.clone()),
         },
@@ -4874,24 +4885,39 @@ default = "rust-lld"
     fn a_config_file_is_a_source_of_limits_only_when_it_exists() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.toml");
-        let source = || {
-            let env = EnvLayer::new(Vec::<(String, String)>::new());
+        let source = |env: &[(&str, &str)]| {
+            let env = env
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()));
+            let env = EnvLayer::new(env);
             Config::from_layers_for_cli(&env, Some(&GlobalFile::at(&path)))
                 .unwrap()
                 .1
                 .retention
                 .limits_source
         };
+        let max_size = ("MBX_GC_MAX_SIZE", "300GiB");
+        let max_total_size = ("MBX_GC_MAX_TOTAL_SIZE", "none");
+        // Not a limit of the store, nor of the whole cache.
+        let target_max_size = ("MBX_TARGET_MAX_SIZE", "300GiB");
 
-        assert_eq!(
-            source(),
-            LimitsSource::Defaults {
-                looked_for: Some(path.clone())
-            }
-        );
+        for env in [&[][..], &[target_max_size]] {
+            assert_eq!(
+                source(env),
+                LimitsSource::Defaults {
+                    looked_for: Some(path.clone())
+                },
+                "{env:?}"
+            );
+        }
+        for env in [[max_size], [max_total_size]] {
+            assert_eq!(source(&env), LimitsSource::Environment, "{env:?}");
+        }
         // The defaults are what the person who wrote an empty file asked for.
         std::fs::write(&path, "").unwrap();
-        assert_eq!(source(), LimitsSource::File(path.clone()));
+        for env in [&[][..], &[max_size]] {
+            assert_eq!(source(env), LimitsSource::File(path.clone()), "{env:?}");
+        }
     }
 
     #[test]

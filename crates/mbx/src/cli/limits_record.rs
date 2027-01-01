@@ -127,6 +127,25 @@ pub(super) fn settle(config: &Config, retention: &RetentionSettings) {
     }
 }
 
+/// Bring the record up to date after a collection to a size that a person
+/// stated. The caller holds the collector lock.
+///
+/// Without a config file, that size is the decision to collect this store
+/// without the limits of the recorded one, thus the record goes.
+pub(super) fn settle_after_stated_size(config: &Config, retention: &RetentionSettings) {
+    if !matches!(retention.limits_source, LimitsSource::Defaults { .. }) {
+        return settle(config, retention);
+    }
+    let record = config.store_dir().join(RECORD);
+    match std::fs::remove_file(&record) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => log::warn!(
+            "later collections without a config file will remove nothing, because {} is still there: {error}. Delete that file to collect with the default limits",
+            record.display()
+        ),
+        _ => {}
+    }
+}
+
 fn write(config: &Config, retention: &RetentionSettings, config_file: &Path) -> Result<()> {
     let record = serde_json::to_vec(&Record {
         config_file: config_file.to_string_lossy(),
