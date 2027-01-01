@@ -486,6 +486,10 @@ pub(crate) struct DiskSpace {
 /// [`disk_total_bytes`] and the free space beside it, from one probe of the
 /// nearest existing ancestor.
 pub(crate) fn disk_space(path: &Path) -> Option<DiskSpace> {
+    #[cfg(test)]
+    if let Some(space) = crate::test_disk::space() {
+        return Some(space);
+    }
     let existing = path.ancestors().find(|ancestor| ancestor.exists())?;
     disk_space_at(existing)
 }

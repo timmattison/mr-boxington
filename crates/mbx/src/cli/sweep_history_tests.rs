@@ -10,7 +10,7 @@ use std::time::Duration;
 const MBX_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Each line of the history of `store`, the oldest first.
-fn history(store: &Path) -> Vec<Value> {
+pub(super) fn history(store: &Path) -> Vec<Value> {
     std::fs::read_to_string(store.join("gc/v1/sweep-history.jsonl"))
         .unwrap_or_default()
         .lines()
@@ -19,7 +19,7 @@ fn history(store: &Path) -> Vec<Value> {
 }
 
 /// The bytes of the files on disk that the size of the action store counts.
-fn bytes_on_disk(store: &Path) -> u64 {
+pub(super) fn bytes_on_disk(store: &Path) -> u64 {
     fn tree(path: &Path) -> u64 {
         let Ok(entries) = std::fs::read_dir(path) else {
             return 0;
@@ -38,23 +38,27 @@ fn bytes_on_disk(store: &Path) -> u64 {
 }
 
 /// A configuration in `root` whose automatic sweep always is due.
-fn swept_config(root: &Path) -> Config {
+pub(super) fn swept_config(root: &Path) -> Config {
     let mut config = super::cargo_tests::managed_target_config(root);
     config.gc.auto = true;
     config.gc.interval = Duration::ZERO;
     config
 }
 
-/// Store an object of each size, the first one used the longest ago.
-fn store_objects(store: &Path, sizes: &[usize]) {
+/// Store an object of each size, the first one used the longest ago. Returns
+/// the path of each object, in the order of `sizes`.
+pub(super) fn store_objects(store: &Path, sizes: &[usize]) -> Vec<PathBuf> {
     let cas = LocalCas::new(store);
-    for (index, size) in (0_u8..).zip(sizes) {
+    let objects = (0_u8..).zip(sizes).map(|(index, size)| {
         let contents = vec![index; *size];
         let digest = CacheDigest::blake3(&contents);
         cas.store_bytes(&digest, &contents).unwrap();
         let used = filetime::FileTime::from_unix_time(i64::from(index) + 1, 0);
-        crate::filetime_compat::set_file_times(cas.path_for(&digest).unwrap(), used, used).unwrap();
-    }
+        let object = cas.path_for(&digest).unwrap();
+        crate::filetime_compat::set_file_times(&object, used, used).unwrap();
+        object
+    });
+    objects.collect()
 }
 
 /// The automatic sweep of a build, or `mbx gc` with no flag.
@@ -175,7 +179,7 @@ fn a_dry_run_appends_no_line() {
 }
 
 /// What each class but the action store holds, by its own measurement.
-fn other_classes(config: &Config) -> [(&'static str, u64); 4] {
+pub(super) fn other_classes(config: &Config) -> [(&'static str, u64); 4] {
     let state = build_server::state_dir(&config.cache_dir);
     [
         (
@@ -204,22 +208,34 @@ fn other_classes(config: &Config) -> [(&'static str, u64); 4] {
 /// Learned incremental state of `bytes` bytes and its bookkeeping, for a
 /// checkout in `root`.
 fn incremental_session(config: &Config, root: &Path, bytes: usize) {
+    incremental_unit(config, root, "unit", bytes, 1);
+}
+
+/// The learned incremental state of the unit `name`, last used at the Unix time
+/// `used`. All units are of one checkout in `root`.
+pub(super) fn incremental_unit(
+    config: &Config,
+    root: &Path,
+    name: &str,
+    bytes: usize,
+    used: i64,
+) -> PathBuf {
     let workspace = root.join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let checkout =
         crate::incremental::touch(&config.cache_dir.join("incremental"), &workspace).unwrap();
-    let session = checkout
-        .directory
-        .join("blake3/unit/widget-0abc/s-1-a-finished");
+    let unit = checkout.directory.join("blake3").join(name);
+    let session = unit.join("widget-0abc/s-1-a-finished");
     std::fs::create_dir_all(&session).unwrap();
     std::fs::write(session.join("dep-graph.bin"), vec![0; bytes]).unwrap();
-    crate::filetime_compat::set_file_mtime(&session, filetime::FileTime::from_unix_time(1, 0))
+    crate::filetime_compat::set_file_mtime(&session, filetime::FileTime::from_unix_time(used, 0))
         .unwrap();
+    unit
 }
 
 /// Something that [`retention_under_other_classes`] removes in each class but
 /// the action store.
-fn fill_other_classes(config: &Config, root: &Path) {
+pub(super) fn fill_other_classes(config: &Config, root: &Path) {
     for (name, updated) in [("older", 1), ("newer", 2)] {
         low_disk_view(config, root, name, updated, &[("artifact", 64)], false);
     }
@@ -286,7 +302,7 @@ fn a_line_gives_what_each_other_class_lost() {
 }
 
 /// Make `class` impossible to list, thus also to measure and to collect.
-fn break_class(config: &Config, class: &str) {
+pub(super) fn break_class(config: &Config, class: &str) {
     let broken = match class {
         "targets" => config.target.root.join("v1"),
         "incremental" => config.cache_dir.join("incremental"),

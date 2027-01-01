@@ -11,10 +11,14 @@ Objects that no live checkout needs are evicted first, and objects that the late
 
 An evicted object is rebuilt when a build needs it again.
 
+A collection that reads a config file records that file and its limits in the cache, in `gc/v1/limits.json`. If a later `mbx gc` finds no config file, it removes nothing, prints the two paths, and fails, because the default limits can be far below yours. To collect with the default limits again, give `--max-size`: that run also removes the record. `MBX_GC_MAX_SIZE` and `MBX_GC_MAX_TOTAL_SIZE` also count as limits of your own: with one of them, `mbx gc` collects, and the record stays.
+
 ## Flags
 - **`--max-size <SIZE>`** — Size the action store may occupy afterwards, such as `20GiB`.
 
   Defaults to `gc.max_size`. Managed targets, learned incremental state, and generated source trees are still collected to their own budgets. Incremental units expire individually. Over budget, mbx evicts units from deleted checkouts first, least recently used first within each group. Held rustc session locks protect units. In a checkout a build is using, only finished rustc sessions are removed, and units used in the last hour are kept unless they have expired, outgrown half the incremental budget, or the disk is short of `gc.min_free_size`. With `gc.max_total_size` set, incremental state and generated source trees default to a cap of 10% of the total, at least 10 GiB but never above the total; managed targets use what remains after them and the action store, whose share this flag caps.
+
+  Without a config file, and without `MBX_GC_MAX_SIZE` and `MBX_GC_MAX_TOTAL_SIZE`, this flag also removes the record of the limits that an earlier config file gave the cache. Later collections without a config file then use the default limits.
 - **`--json`** — Print a stable machine-readable report.
 - **`--dry-run`** — Show what collection would remove without changing any files.
 

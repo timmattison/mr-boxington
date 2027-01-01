@@ -358,9 +358,11 @@ fn the_first_run_notice_states_the_resolved_caps() {
         target_max_age: Some(std::time::Duration::from_secs(30 * 86_400)),
         target_max_executable_builds: None,
         target_prune_outdated_dependencies: true,
+        target_prune_abandoned: true,
         incremental_max_bytes: Some(20 * 1024 * 1024 * 1024),
         incremental_max_age: Some(std::time::Duration::from_secs(30 * 86_400)),
         build_server_max_bytes: None,
+        build_server_max_age: Some(crate::build_server::inputs::INPUT_RETENTION),
         events_max_age: Some(std::time::Duration::from_secs(7 * 86_400)),
         events_max_sessions: Some(256),
         rustc_max_age: None,
@@ -370,6 +372,7 @@ fn the_first_run_notice_states_the_resolved_caps() {
         max_growth_bytes: None,
         evict_executables_first: false,
         cache_executables: true,
+        limits_source: Default::default(),
     };
 
     let notice = first_run_notice(&config, &retention, false);
@@ -392,10 +395,12 @@ fn the_first_run_notice_omits_limits_that_are_off() {
         target_max_bytes: None,
         target_max_executable_builds: None,
         target_prune_outdated_dependencies: true,
+        target_prune_abandoned: true,
         target_max_age: None,
         incremental_max_bytes: None,
         incremental_max_age: None,
         build_server_max_bytes: None,
+        build_server_max_age: Some(crate::build_server::inputs::INPUT_RETENTION),
         events_max_age: Some(std::time::Duration::from_secs(7 * 86_400)),
         events_max_sessions: Some(256),
         rustc_max_age: None,
@@ -405,6 +410,7 @@ fn the_first_run_notice_omits_limits_that_are_off() {
         max_growth_bytes: None,
         evict_executables_first: false,
         cache_executables: true,
+        limits_source: Default::default(),
     };
 
     let notice = first_run_notice(&config, &retention, false);

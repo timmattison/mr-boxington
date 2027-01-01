@@ -5,6 +5,7 @@
 //! smaller: what each collection removed, and which limit made it do so.
 
 use super::gc::{FreeSpace, LowDisk, ShortDisks};
+use super::limits_record::Refusal;
 use crate::build_server::inputs as build_server;
 use crate::config::{Config, RetentionSettings};
 use crate::rotating_log::{MAX_BYTES, RotatingLog};
@@ -135,9 +136,18 @@ impl Pass {
             remaining_bytes,
         }
     }
+
+    /// This pass, over a class that held `bytes` before it.
+    pub(super) fn over(self, bytes: Option<u64>) -> Self {
+        Self {
+            before_bytes: bytes,
+            ..self
+        }
+    }
 }
 
-/// What the store held before is in its [`store::CollectionDetail`].
+/// What the store held before is in its [`store::CollectionDetail`], thus a
+/// caller gives it to [`Pass::over`].
 impl From<&store::GcOutcome> for Pass {
     fn from(outcome: &store::GcOutcome) -> Self {
         Self {
@@ -225,17 +235,18 @@ pub(super) struct Class {
     after_bytes: Option<u64>,
     #[serde(flatten)]
     removed: Removed,
+    /// Whether a pass is counted. Only the first one finds what the class held
+    /// before the collection.
+    #[serde(skip)]
+    passed: bool,
 }
 
 impl Class {
     /// The first pass over a class.
     pub(super) fn first(pass: impl Into<Pass>) -> Self {
-        let pass = pass.into();
-        Self {
-            before_bytes: pass.before_bytes,
-            after_bytes: pass.remaining_bytes,
-            removed: pass.removed,
-        }
+        let mut class = Self::default();
+        class.add(pass);
+        class
     }
 
     /// The first pass over the inputs of a build server. A machine that never
@@ -267,6 +278,9 @@ impl Class {
     /// Count a pass over the class, after those already counted.
     pub(super) fn add(&mut self, pass: impl Into<Pass>) {
         let pass = pass.into();
+        if !std::mem::replace(&mut self.passed, true) {
+            self.before_bytes = pass.before_bytes;
+        }
         self.removed.add(&pass.removed);
         self.after_bytes = pass.remaining_bytes;
     }
@@ -282,7 +296,7 @@ pub(super) struct Classes {
 }
 
 /// The size that the collection held the action store to.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Serialize)]
 pub(super) struct StoreBudget {
     /// `--max-size`, or else `gc.max_size`.
     max_bytes: u64,
@@ -356,7 +370,10 @@ struct Line<'a> {
     #[serde(flatten)]
     trigger: &'a Trigger,
     settings: Settings,
-    store_budget: &'a StoreBudget,
+    /// Why the collection did not use the settings, when it did not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refused: Option<&'a str>,
+    store_budget: Option<&'a StoreBudget>,
     short_disks: Vec<ShortDisk>,
     classes: &'a Classes,
     executables_first: &'a Removed,
@@ -368,7 +385,9 @@ pub(super) struct Collection {
     trigger: Trigger,
     started: jiff::Timestamp,
     free_before: FreeSpace,
-    pub(super) store_budget: StoreBudget,
+    refused: Option<String>,
+    /// `None` until the collection holds the store to a size.
+    pub(super) store_budget: Option<StoreBudget>,
     pub(super) short_disks: ShortDisks,
     pub(super) classes: Classes,
     pub(super) executables_first: Removed,
@@ -381,11 +400,17 @@ impl Collection {
             trigger,
             started: jiff::Timestamp::now(),
             free_before: FreeSpace::measure(config, &crate::util::disk_space),
-            store_budget: StoreBudget::default(),
+            refused: None,
+            store_budget: None,
             short_disks: ShortDisks::default(),
             classes: Classes::default(),
             executables_first: Removed::default(),
         }
+    }
+
+    /// Say that the collection does not use its limits, and why.
+    pub(super) fn refuse(&mut self, refusal: &Refusal) {
+        self.refused = Some(refusal.to_string());
     }
 
     /// Count the results of whole compiler versions that the collection
@@ -403,11 +428,11 @@ impl Collection {
     ) {
         let action_store = &mut self.classes.action_store;
         // The compiler versions were gone when the sweep measured the store.
-        action_store.before_bytes = action_store
+        let before = action_store
             .removed
             .removed_bytes
             .map(|removed| detail.bytes_before.saturating_add(removed));
-        action_store.add(outcome);
+        action_store.add(Pass::from(outcome).over(before));
         self.executables_first.add(&detail.into());
     }
 
@@ -438,7 +463,8 @@ impl Collection {
             finished: utc(jiff::Timestamp::now()),
             trigger: &self.trigger,
             settings: Settings::new(config, retention),
-            store_budget: &self.store_budget,
+            refused: self.refused.as_deref(),
+            store_budget: self.store_budget.as_ref(),
             short_disks: self.short_disks.iter().map(ShortDisk::from).collect(),
             classes: &self.classes,
             executables_first: &self.executables_first,

@@ -4524,6 +4524,24 @@ fn recording_a_sweep_refreshes_the_existing_marker_without_truncating_it() {
 }
 
 #[test]
+fn a_refused_sweep_and_a_finished_one_have_stamps_of_their_own() {
+    let hour = Duration::from_secs(3600);
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+
+    record_refused_sweep(store).unwrap();
+    assert!(!refused_sweep_is_due(store, hour));
+    assert!(refused_sweep_is_due(store, Duration::ZERO));
+    assert!(sweep_is_due(store, hour), "nothing collected the store");
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    record_sweep(store).unwrap();
+    assert!(!sweep_is_due(store, hour));
+    assert!(refused_sweep_is_due(store, hour));
+}
+
+#[test]
 fn drops_an_action_result_whose_output_tree_lost_a_file() {
     let directory = tempfile::tempdir().unwrap();
     let store = directory.path();

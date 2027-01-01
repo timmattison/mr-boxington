@@ -245,8 +245,8 @@ pub(crate) fn check_disk_after_compile() {
     ) else {
         return;
     };
-    let mut config = match Config::load() {
-        Ok(config) => config,
+    let (mut config, settings) = match Config::load_from_environment() {
+        Ok(loaded) => loaded,
         Err(error) => {
             log::debug!("the sweep check could not load configuration: {error:#}");
             return;
@@ -258,6 +258,7 @@ pub(crate) fn check_disk_after_compile() {
     config.target.root = target_root.into();
     crate::cli::schedule_sweep_after_compile(
         &config,
+        &settings.retention,
         triggers,
         &crate::util::disk_space,
         &|config| crate::cli::spawn_collector_from(Path::new(&executable), config),

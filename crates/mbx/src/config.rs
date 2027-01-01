@@ -13,6 +13,8 @@ use mbx_cache_core::{
 };
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use usage_config::{EnvLayer, FileLayer, FileScope, Layers};
 
@@ -1103,7 +1105,9 @@ struct RawGc {
     /// much less, the wait for the next automatic sweep is capped at five
     /// minutes, the same as below `gc.min_free_size`, and a compilation that
     /// misses the cache can start it before its build ends. That sweep
-    /// collects to the usual budgets and no further.
+    /// collects to the usual budgets and no further. A collection that does not
+    /// use its limits, because it did not find the config file that set those of
+    /// the cache, records no free space.
     ///
     /// The measure is free space, not the cache's own size: it counts managed
     /// targets, incremental state, and the action store alike, but also
@@ -1568,11 +1572,16 @@ pub(crate) struct RetentionSettings {
     /// Whether collection removes units of dependency versions a managed
     /// target's lockfile no longer lists ahead of `target_max_age`.
     pub target_prune_outdated_dependencies: bool,
+    /// Whether each collection removes the managed targets of checkouts that
+    /// are gone. If not, they go only for a size limit, before all others.
+    pub target_prune_abandoned: bool,
     pub incremental_max_bytes: Option<u64>,
     pub incremental_max_age: Option<Duration>,
     /// What a build server may keep of the inputs other machines send it;
     /// `None` keeps them until they age out.
     pub build_server_max_bytes: Option<u64>,
+    /// How long a build server keeps an input that nothing uses.
+    pub build_server_max_age: Option<Duration>,
     pub events_max_age: Option<Duration>,
     pub events_max_sessions: Option<usize>,
     /// Age past which a compiler version's cached results are collected;
@@ -1594,6 +1603,71 @@ pub(crate) struct RetentionSettings {
     /// `cache_executables` as it is set. The history of the collections names
     /// it, and `evict_executables_first` is what a collection does about it.
     pub cache_executables: bool,
+    pub limits_source: LimitsSource,
+}
+
+/// Where the size limits of a collection come from.
+///
+/// The defaults suit a store that nobody sized. A collection that has only
+/// those must know it, because the store can be one that a config file sized
+/// and that this process did not find.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LimitsSource {
+    /// The global config file at this path, also when it sets no limit.
+    File(PathBuf),
+    /// There was no config file, but the environment sets the limit of the
+    /// action store or of the whole cache.
+    Environment,
+    /// The defaults, because there was no config file.
+    Defaults {
+        /// Where the file was not, or `None` without a config directory.
+        looked_for: Option<PathBuf>,
+    },
+}
+
+impl Default for LimitsSource {
+    fn default() -> Self {
+        Self::Defaults { looked_for: None }
+    }
+}
+
+/// The global config file as a layer.
+///
+/// The layer takes a file that is not there for an empty one. This type also
+/// tells, after a load, which of the two it was.
+struct GlobalFile {
+    path: PathBuf,
+    layer: FileLayer,
+    found: Arc<AtomicBool>,
+}
+
+impl GlobalFile {
+    fn at(path: impl Into<PathBuf>) -> Self {
+        Self::reading(path.into(), |text| text.to_owned())
+    }
+
+    /// The file at `path`, as if it had `contents`. It must exist: the layer
+    /// asks for no text of a file that does not.
+    fn with_contents(path: &Path, contents: String) -> Self {
+        Self::reading(path.to_owned(), move |_| contents.clone())
+    }
+
+    fn reading(path: PathBuf, text: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
+        let found = Arc::new(AtomicBool::new(false));
+        let layer = FileLayer::at(&path, FileScope::Global).preprocess({
+            let found = Arc::clone(&found);
+            move |read| {
+                found.store(true, Ordering::Relaxed);
+                Ok(text(read))
+            }
+        });
+        Self { path, layer, found }
+    }
+
+    /// Whether a load read the file.
+    fn found(&self) -> bool {
+        self.found.load(Ordering::Relaxed)
+    }
 }
 
 impl RetentionSettings {
@@ -1605,11 +1679,41 @@ impl RetentionSettings {
         }
     }
 
-    /// The units collection removes from a managed target ahead of their age.
+    /// These settings for a collection that only frees disk space: nothing
+    /// goes for a limit of size, age, or number, nor because its checkout is
+    /// gone, and growth brings no sweep forward. Each field is written out, so
+    /// that a new limit gets a decision.
+    pub(crate) fn only_for_free_space(&self) -> Self {
+        Self {
+            target_max_bytes: None,
+            target_max_age: None,
+            target_max_executable_builds: None,
+            target_prune_outdated_dependencies: false,
+            target_prune_abandoned: false,
+            incremental_max_bytes: None,
+            incremental_max_age: None,
+            build_server_max_bytes: None,
+            build_server_max_age: None,
+            events_max_age: None,
+            events_max_sessions: None,
+            rustc_max_age: None,
+            max_total_bytes: None,
+            max_growth_bytes: None,
+            // How much space to free, and what to take first for it.
+            min_free: self.min_free,
+            target_precedence: self.target_precedence.clone(),
+            evict_executables_first: self.evict_executables_first,
+            cache_executables: self.cache_executables,
+            limits_source: self.limits_source.clone(),
+        }
+    }
+
+    /// What collection removes from the managed targets ahead of their limits.
     pub(crate) fn target_early_removal(&self) -> crate::target::EarlyRemoval {
         crate::target::EarlyRemoval {
             max_executable_builds: self.target_max_executable_builds,
             outdated_dependencies: self.target_prune_outdated_dependencies,
+            abandoned_targets: self.target_prune_abandoned,
         }
     }
 }
@@ -1820,9 +1924,11 @@ impl Default for RetentionSettings {
             target_max_age: Some(DEFAULT_TARGET_MAX_AGE),
             target_max_executable_builds: Some(DEFAULT_MAX_EXECUTABLE_BUILDS),
             target_prune_outdated_dependencies: true,
+            target_prune_abandoned: true,
             incremental_max_bytes: Some(INCREMENTAL_BUDGET.fallback),
             incremental_max_age: Some(DEFAULT_TARGET_MAX_AGE),
             build_server_max_bytes: Some(BUILD_SERVER_BUDGET.fallback),
+            build_server_max_age: Some(crate::build_server::inputs::INPUT_RETENTION),
             events_max_age: crate::store::SessionRetention::default().max_age,
             events_max_sessions: crate::store::SessionRetention::default().max_sessions,
             rustc_max_age: None,
@@ -1835,6 +1941,7 @@ impl Default for RetentionSettings {
             max_growth_bytes: None,
             evict_executables_first: !looks_up_executables(true, DEFAULT_CACHE_EXECUTABLES),
             cache_executables: DEFAULT_CACHE_EXECUTABLES,
+            limits_source: LimitsSource::default(),
         }
     }
 }
@@ -1882,16 +1989,18 @@ impl Config {
         Ok((config, settings))
     }
 
-    fn load_from_environment() -> Result<(Self, CliSettings)> {
+    /// Load the configuration with the settings that only mbx reads, without
+    /// the notices that [`Self::load_for_cli`] gives.
+    pub(crate) fn load_from_environment() -> Result<(Self, CliSettings)> {
         let env = EnvLayer::from_process();
-        let file = config_file_path().map(|path| FileLayer::at(path, FileScope::Global));
+        let file = config_file_path().map(GlobalFile::at);
         Self::from_layers_for_cli(&env, file.as_ref())
             .map_err(|error| with_repair_hints(error, &env, file.as_ref()))
     }
 
     fn from_layers_for_cli(
         env: &EnvLayer,
-        file: Option<&FileLayer>,
+        file: Option<&GlobalFile>,
     ) -> Result<(Self, CliSettings)> {
         Self::from_layers_measuring(
             env,
@@ -1904,14 +2013,14 @@ impl Config {
 
     fn from_layers_measuring(
         env: &EnvLayer,
-        file: Option<&FileLayer>,
+        file: Option<&GlobalFile>,
         measure_disk: impl Fn(&Path) -> Option<u64>,
         measure_memory: impl Fn() -> Option<u64>,
         measure_cpus: impl Fn() -> u64,
     ) -> Result<(Self, CliSettings)> {
         let mut layers = Layers::new().then(env);
         if let Some(file) = file {
-            layers = layers.then(file);
+            layers = layers.then(&file.layer);
         }
         let resolved = resolve_layers(layers)?;
         let mut removed_incremental_cap = false;
@@ -1941,6 +2050,7 @@ impl Config {
         let (config, mut settings) =
             Self::from_raw_measuring(raw, measure_disk, measure_memory, measure_cpus)?;
         settings.removed_incremental_cap = removed_incremental_cap;
+        settings.retention.limits_source = limits_source(file, &resolved);
         settings.retired_seed_setting =
             resolved
                 .origin_key("seed_incremental")
@@ -2063,6 +2173,7 @@ impl Config {
             )
             .wrap_err(Invalid("target.max_executable_builds"))?,
             target_prune_outdated_dependencies: raw.target.prune_outdated_dependencies,
+            target_prune_abandoned: true,
             incremental_max_bytes: incremental_budget.unwrap_or_else(|| {
                 Some(total_budget.map_or_else(
                     || INCREMENTAL_BUDGET.resolve(store_disk),
@@ -2080,6 +2191,7 @@ impl Config {
                 };
                 Some(BUILD_SERVER_BUDGET.resolve(disk))
             }),
+            build_server_max_age: Some(crate::build_server::inputs::INPUT_RETENTION),
             events_max_age: parse_optional_duration(&raw.gc.events_max_age)
                 .wrap_err(Invalid("gc.events_max_age"))?,
             events_max_sessions: if is_no_limit(&raw.gc.events_max_sessions) {
@@ -2115,6 +2227,8 @@ impl Config {
             },
             evict_executables_first: !looks_up_executables(raw.cache_links, raw.cache_executables),
             cache_executables: raw.cache_executables,
+            // The raw settings do not tell; the caller has the layers.
+            limits_source: LimitsSource::default(),
         };
         let mode = raw.remote.mode.parse().wrap_err(Invalid("remote.mode"))?;
         let s3_conditional_writes = raw
@@ -2746,6 +2860,24 @@ impl std::fmt::Display for Invalid {
     }
 }
 
+/// Where the limits come from, after the layers were read.
+fn limits_source(file: Option<&GlobalFile>, resolved: &usage_config::Resolved) -> LimitsSource {
+    let from_environment = |setting| {
+        resolved
+            .origin_key(setting)
+            .is_some_and(|origin| origin.kind == usage_config::SourceKind::ENV)
+    };
+    match file {
+        Some(file) if file.found() => LimitsSource::File(file.path.clone()),
+        _ if from_environment("gc.max_size") || from_environment("gc.max_total_size") => {
+            LimitsSource::Environment
+        }
+        _ => LimitsSource::Defaults {
+            looked_for: file.map(|file| file.path.clone()),
+        },
+    }
+}
+
 fn is_retired_setting(warning: &usage_config::Warning) -> bool {
     warning.kind == usage_config::WarningKind::UnknownSetting
         && warning.origin.as_ref().is_some_and(|origin| {
@@ -2764,11 +2896,11 @@ fn is_retired_setting(warning: &usage_config::Warning) -> bool {
 fn with_repair_hints(
     error: jdx_err::Report,
     env: &EnvLayer,
-    file: Option<&FileLayer>,
+    file: Option<&GlobalFile>,
 ) -> jdx_err::Report {
     let mut layers = Layers::new().then(env);
     if let Some(file) = file {
-        layers = layers.then(file);
+        layers = layers.then(&file.layer);
     }
     let Ok(resolved) = resolve_layers(layers) else {
         return error;
@@ -2862,9 +2994,9 @@ fn resolve_settings_from(env: Option<&EnvLayer>) -> Result<usage_config::Resolve
     if let Some(env) = env {
         layers = layers.then(env);
     }
-    let file = config_file_path().map(|path| FileLayer::at(path, FileScope::Global));
+    let file = config_file_path().map(GlobalFile::at);
     if let Some(file) = &file {
-        layers = layers.then(file);
+        layers = layers.then(&file.layer);
     }
     resolve_layers(layers)
 }
@@ -2875,7 +3007,7 @@ fn resolve_settings_from(env: Option<&EnvLayer>) -> Result<usage_config::Resolve
 /// `path` must exist, because the file layer treats a missing file as empty
 /// before it ever reaches the text it is handed here.
 pub(crate) fn check_global_file(path: &Path, contents: String) -> Result<()> {
-    let file = FileLayer::at(path, FileScope::Global).preprocess(move |_| Ok(contents.clone()));
+    let file = GlobalFile::with_contents(path, contents);
     Config::from_layers_for_cli(&EnvLayer::new(Vec::<(String, String)>::new()), Some(&file))
         .map(|_| ())
 }
@@ -3018,7 +3150,7 @@ mod tests {
         let file = file.map(|contents| {
             let path = directory.path().join("config.toml");
             std::fs::write(&path, contents).unwrap();
-            FileLayer::at(path, FileScope::Global)
+            GlobalFile::at(path)
         });
         Config::from_layers_measuring(&env, file.as_ref(), measure_disk, || Some(32 * GIB), || 8)
     }
@@ -4754,7 +4886,7 @@ default = "rust-lld"
         )
         .unwrap();
         let env = EnvLayer::new(Vec::<(String, String)>::new());
-        let file = FileLayer::at(&path, FileScope::Global);
+        let file = GlobalFile::at(&path);
         let error = Config::from_layers_for_cli(&env, Some(&file)).unwrap_err();
         let message = format!("{:#}", with_repair_hints(error, &env, Some(&file)));
         assert!(message.contains("invalid gc.interval"), "{message}");
@@ -4766,6 +4898,45 @@ default = "rust-lld"
             !message.contains("learned_incremental_max_size"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_config_file_is_a_source_of_limits_only_when_it_exists() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let source = |env: &[(&str, &str)]| {
+            let env = env
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()));
+            let env = EnvLayer::new(env);
+            Config::from_layers_for_cli(&env, Some(&GlobalFile::at(&path)))
+                .unwrap()
+                .1
+                .retention
+                .limits_source
+        };
+        let max_size = ("MBX_GC_MAX_SIZE", "300GiB");
+        let max_total_size = ("MBX_GC_MAX_TOTAL_SIZE", "none");
+        // Not a limit of the store, nor of the whole cache.
+        let target_max_size = ("MBX_TARGET_MAX_SIZE", "300GiB");
+
+        for env in [&[][..], &[target_max_size]] {
+            assert_eq!(
+                source(env),
+                LimitsSource::Defaults {
+                    looked_for: Some(path.clone())
+                },
+                "{env:?}"
+            );
+        }
+        for env in [[max_size], [max_total_size]] {
+            assert_eq!(source(&env), LimitsSource::Environment, "{env:?}");
+        }
+        // The defaults are what the person who wrote an empty file asked for.
+        std::fs::write(&path, "").unwrap();
+        for env in [&[][..], &[max_size]] {
+            assert_eq!(source(env), LimitsSource::File(path.clone()), "{env:?}");
+        }
     }
 
     #[test]

@@ -13,9 +13,11 @@ fn combined_budget_respects_component_caps_and_occupied_reserves() {
         target_max_age: None,
         target_max_executable_builds: None,
         target_prune_outdated_dependencies: true,
+        target_prune_abandoned: true,
         incremental_max_bytes: Some(20),
         incremental_max_age: None,
         build_server_max_bytes: None,
+        build_server_max_age: Some(crate::build_server::inputs::INPUT_RETENTION),
         events_max_age: Some(Duration::from_secs(7 * 86_400)),
         events_max_sessions: Some(256),
         rustc_max_age: None,
@@ -25,6 +27,7 @@ fn combined_budget_respects_component_caps_and_occupied_reserves() {
         max_growth_bytes: None,
         evict_executables_first: false,
         cache_executables: true,
+        limits_source: Default::default(),
     };
 
     assert_eq!(target_budget(&retention, 70, 10), Some(20));
@@ -218,10 +221,12 @@ pub(super) fn always_short() -> RetentionSettings {
         target_max_bytes: None,
         target_max_executable_builds: None,
         target_prune_outdated_dependencies: true,
+        target_prune_abandoned: true,
         target_max_age: None,
         incremental_max_bytes: None,
         incremental_max_age: None,
         build_server_max_bytes: None,
+        build_server_max_age: Some(crate::build_server::inputs::INPUT_RETENTION),
         events_max_age: Some(Duration::from_secs(7 * 86_400)),
         events_max_sessions: Some(256),
         rustc_max_age: None,
@@ -231,6 +236,7 @@ pub(super) fn always_short() -> RetentionSettings {
         target_precedence: Default::default(),
         evict_executables_first: false,
         cache_executables: true,
+        limits_source: Default::default(),
     }
 }
 
@@ -303,7 +309,13 @@ fn a_short_disk_claims_a_detached_collector_without_running_one_here() {
         Ok(())
     };
 
-    schedule_sweep_after_compile(&config, short_under(MinFree::Bytes(90)), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        short_under(MinFree::Bytes(90)),
+        &disk,
+        &spawn,
+    );
 
     assert_eq!(spawned.get(), 1);
 }
@@ -325,7 +337,13 @@ fn a_disk_with_room_does_not_start_a_collector() {
         Ok(())
     };
 
-    schedule_sweep_after_compile(&config, short_under(MinFree::Bytes(90)), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        short_under(MinFree::Bytes(90)),
+        &disk,
+        &spawn,
+    );
 
     assert_eq!(spawned.get(), 0);
 }
@@ -353,7 +371,13 @@ fn a_disk_smaller_than_the_default_minimum_is_short_only_when_it_fills() {
         Ok(())
     };
 
-    schedule_sweep_after_compile(&config, short_under(MinFree::ShareOfDisk), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        short_under(MinFree::ShareOfDisk),
+        &disk,
+        &spawn,
+    );
     assert_eq!(
         spawned.get(),
         0,
@@ -361,7 +385,13 @@ fn a_disk_smaller_than_the_default_minimum_is_short_only_when_it_fills() {
     );
 
     available.set(GIB / 2);
-    schedule_sweep_after_compile(&config, short_under(MinFree::ShareOfDisk), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        short_under(MinFree::ShareOfDisk),
+        &disk,
+        &spawn,
+    );
     assert_eq!(
         spawned.get(),
         1,
@@ -388,7 +418,13 @@ fn low_disk_collection_respects_auto_off_and_the_sweep_stamp() {
     };
 
     config.gc.auto = false;
-    schedule_sweep_after_compile(&config, short_under(MinFree::Bytes(90)), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        short_under(MinFree::Bytes(90)),
+        &disk,
+        &spawn,
+    );
     assert_eq!(
         spawned.get(),
         0,
@@ -397,7 +433,13 @@ fn low_disk_collection_respects_auto_off_and_the_sweep_stamp() {
 
     config.gc.auto = true;
     assert!(crate::store::claim_sweep(&config.store_dir(), config.gc.interval).unwrap());
-    schedule_sweep_after_compile(&config, short_under(MinFree::Bytes(90)), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        short_under(MinFree::Bytes(90)),
+        &disk,
+        &spawn,
+    );
     assert_eq!(spawned.get(), 0, "a fresh sweep stamp is not due");
 }
 
@@ -411,7 +453,7 @@ fn grown_past_limit(max_growth_bytes: u64) -> SweepTriggers {
 
 /// Leave the store as a sweep that finished `ago` would have, with `free` on
 /// the cache disk at the time.
-fn swept(store: &Path, ago: Duration, free: u64) {
+pub(super) fn swept(store: &Path, ago: Duration, free: u64) {
     store::record_sweep(store).unwrap();
     std::fs::OpenOptions::new()
         .write(true)
@@ -602,10 +644,22 @@ fn a_target_root_that_cannot_be_compared_is_not_measured_as_a_second_disk() {
         Ok(())
     };
 
-    schedule_sweep_after_compile(&config, grown_past_limit(50), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        grown_past_limit(50),
+        &disk,
+        &spawn,
+    );
     assert_eq!(spawned.get(), 0, "30 lost once is within the limit");
 
-    schedule_sweep_after_compile(&config, grown_past_limit(29), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        grown_past_limit(29),
+        &disk,
+        &spawn,
+    );
     assert_eq!(spawned.get(), 1);
 }
 
@@ -629,10 +683,22 @@ fn growth_within_the_limit_waits_for_the_interval() {
         Ok(())
     };
 
-    schedule_sweep_after_compile(&config, grown_past_limit(40), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        grown_past_limit(40),
+        &disk,
+        &spawn,
+    );
     assert_eq!(spawned.get(), 0, "the disk has lost the limit and no more");
 
-    schedule_sweep_after_compile(&config, grown_past_limit(39), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        grown_past_limit(39),
+        &disk,
+        &spawn,
+    );
     assert_eq!(spawned.get(), 1, "one byte past the limit is due");
 }
 
@@ -656,17 +722,35 @@ fn growth_is_not_measured_without_a_limit_or_a_record() {
         Ok(())
     };
 
-    schedule_sweep_after_compile(&config, SweepTriggers::default(), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        SweepTriggers::default(),
+        &disk,
+        &spawn,
+    );
     assert_eq!(spawned.get(), 0, "gc.max_growth_size = none");
 
     // A store last swept by an mbx that recorded no free space.
     std::fs::remove_file(store.join(SWEEP_FREE_SPACE)).unwrap();
-    schedule_sweep_after_compile(&config, grown_past_limit(0), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        grown_past_limit(0),
+        &disk,
+        &spawn,
+    );
     assert_eq!(spawned.get(), 0, "nothing to measure growth from");
 
     config.gc.auto = false;
     swept(&store, Duration::from_secs(600), 100);
-    schedule_sweep_after_compile(&config, grown_past_limit(0), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        grown_past_limit(0),
+        &disk,
+        &spawn,
+    );
     assert_eq!(spawned.get(), 0, "gc.auto = false");
 }
 
@@ -692,11 +776,18 @@ fn growth_past_the_limit_still_waits_out_the_floor() {
     swept(&store, LOW_DISK_INTERVAL - Duration::from_secs(60), 100);
     schedule_sweep_after_compile(
         &config,
+        &RetentionSettings::default(),
         grown_past_limit(40),
         &|_| panic!("the minimum sweep interval has not elapsed"),
         &spawn,
     );
-    schedule_sweep_after_compile(&config, grown_past_limit(40), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        grown_past_limit(40),
+        &disk,
+        &spawn,
+    );
     assert_eq!(
         spawned.get(),
         0,
@@ -704,7 +795,13 @@ fn growth_past_the_limit_still_waits_out_the_floor() {
     );
 
     swept(&store, LOW_DISK_INTERVAL + Duration::from_secs(60), 100);
-    schedule_sweep_after_compile(&config, grown_past_limit(40), &disk, &spawn);
+    schedule_sweep_after_compile(
+        &config,
+        &RetentionSettings::default(),
+        grown_past_limit(40),
+        &disk,
+        &spawn,
+    );
     assert_eq!(spawned.get(), 1);
 }
 
@@ -1771,10 +1868,10 @@ fn automatic_collector_subprocess() {
     run_automatic(&config, &RetentionSettings::default()).unwrap();
 }
 
-struct TestCollector(std::process::Child);
+pub(super) struct TestCollector(std::process::Child);
 
 impl TestCollector {
-    fn start(root: &Path, abort: bool) -> Self {
+    pub(super) fn start(root: &Path, abort: bool) -> Self {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args([
@@ -1797,7 +1894,7 @@ impl TestCollector {
     ///
     /// Bounded so that a collector which deadlocks before the body fails the
     /// test instead of hanging the suite.
-    fn entered(&mut self) {
+    pub(super) fn entered(&mut self) {
         use std::io::BufRead as _;
         let stderr = self.0.stderr.take().unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -1813,7 +1910,7 @@ impl TestCollector {
     }
 
     /// Wait, at most a minute, for the collector to exit.
-    fn wait(&mut self) -> std::process::ExitStatus {
+    pub(super) fn wait(&mut self) -> std::process::ExitStatus {
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(status) = self.0.try_wait().unwrap() {
@@ -1827,7 +1924,7 @@ impl TestCollector {
         }
     }
 
-    fn release(&mut self, command: &[u8]) {
+    pub(super) fn release(&mut self, command: &[u8]) {
         use std::io::Write as _;
         self.0.stdin.take().unwrap().write_all(command).unwrap();
     }
@@ -1840,7 +1937,7 @@ impl Drop for TestCollector {
     }
 }
 
-fn stale_sweep_store(root: &Path) -> PathBuf {
+pub(super) fn stale_sweep_store(root: &Path) -> PathBuf {
     let config = super::cargo_tests::managed_target_config(root);
     let store = config.store_dir();
     store::record_sweep(&store).unwrap();
@@ -2059,7 +2156,7 @@ fn configured_session_count_reaches_gc_and_dry_run() {
 }
 
 // Collection may leave an empty placeholder; old outputs must be gone.
-fn has_outputs(path: &std::path::Path) -> bool {
+pub(super) fn has_outputs(path: &std::path::Path) -> bool {
     if path.is_file() {
         return true;
     }

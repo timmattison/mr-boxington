@@ -2,7 +2,7 @@ use super::cache::{
     GcActionStoreReport, GcBuildServerReport, GcGeneratedReport, GcIncrementalReport, GcReport,
     GcTargetReport, print_json,
 };
-use super::sweep_history;
+use super::{limits_record, sweep_history};
 use crate::build_server::inputs as build_server;
 use crate::config::{Config, RetentionSettings, SweepTriggers};
 use crate::{store, target};
@@ -64,6 +64,11 @@ pub(super) struct GcArgs {
     /// trees default to a cap of 10% of the total, at least 10 GiB but never
     /// above the total; managed targets use what remains after them and the
     /// action store, whose share this flag caps.
+    ///
+    /// Without a config file, and without `MBX_GC_MAX_SIZE` and
+    /// `MBX_GC_MAX_TOTAL_SIZE`, this flag also removes the record of the limits
+    /// that an earlier config file gave the cache. Later collections without a
+    /// config file then use the default limits.
     #[usage(long, value_name = "SIZE")]
     pub(super) max_size: Option<ByteSize>,
     /// Print a stable machine-readable report.
@@ -117,13 +122,23 @@ pub(super) fn run(
     if !dry_run {
         collector.lock()?;
     }
-    let mut history = sweep_history::Collection::start(
-        config,
-        sweep_history::Trigger::Explicit(sweep_history::Flags {
-            max_size,
-            rustc_version: selection.release.clone(),
-        }),
-    );
+    let trigger = sweep_history::Trigger::Explicit(sweep_history::Flags {
+        max_size,
+        rustc_version: selection.release.clone(),
+    });
+    // Before each collector, the one for a short disk included: a person is
+    // here to read why, and to run the command that they meant.
+    if max_size.is_none()
+        && let Some(refusal) = limits_record::refusal(config, retention)
+    {
+        if !dry_run {
+            let mut history = sweep_history::Collection::start(config, trigger);
+            history.refuse(&refusal);
+            history.record(config, retention);
+        }
+        jdx_err::bail!("{refusal}");
+    }
+    let mut history = sweep_history::Collection::start(config, trigger);
     // Outside every combined budget: what a build server keeps for other
     // machines is held to its own. First, so the limits below see the disk
     // it gave back.
@@ -217,8 +232,11 @@ pub(super) fn run(
         .filter(|_| accounting_complete)
         .map(|bytes| bytes.saturating_add(reserved_bytes));
     let store_budget = store_budget(retention, max_bytes, non_store_bytes);
-    history.store_budget =
-        sweep_history::StoreBudget::new(max_bytes, store_budget, &history.classes);
+    history.store_budget = Some(sweep_history::StoreBudget::new(
+        max_bytes,
+        store_budget,
+        &history.classes,
+    ));
     // Small and never load-bearing: a swept flight costs at most one
     // compilation that would have been a hit, so it is not part of the
     // budget arithmetic or the dry run's accounting.
@@ -309,6 +327,7 @@ pub(super) fn run(
                 history.store_sweep_failed(stored_bytes(&store));
                 low_disk.add_to(&mut history);
                 history.record(config, retention);
+                limits_record::settle(config, retention);
             }
             if !json {
                 for line in low_disk_notice.into_iter().chain(target_lines) {
@@ -375,6 +394,11 @@ pub(super) fn run(
         // early with everything else already removed.
         record_free_space(config);
         history.record(config, retention);
+        if max_size.is_some() {
+            limits_record::settle_after_stated_size(config, retention);
+        } else {
+            limits_record::settle(config, retention);
+        }
     }
     let final_non_store_bytes =
         remeasured_non_store_bytes(config, retention, non_store_bytes, low_disk_freed);
@@ -521,7 +545,8 @@ pub(super) fn collect_build_server(
     max_bytes: Option<u64>,
     dry_run: bool,
 ) -> Option<build_server::PruneOutcome> {
-    collect_build_server_with(config, dry_run, |_| max_bytes)
+    let max_age = Some(build_server::INPUT_RETENTION);
+    collect_build_server_with(config, max_age, dry_run, |_| max_bytes)
 }
 
 /// What build-server inputs to record for other accounts: the size the last
@@ -537,7 +562,7 @@ pub(super) fn build_server_holding(
         .map(|outcome| outcome.remaining_bytes)
 }
 
-/// Collect what this machine keeps as a build server: inputs past their age
+/// Collect what this machine keeps as a build server: inputs past `max_age`
 /// or the size `limit` gives, least recently used first, and sandboxes that
 /// processes which died left. `None` on a machine that has never served.
 ///
@@ -547,6 +572,7 @@ pub(super) fn build_server_holding(
 /// is logged and counts as nothing freed.
 fn collect_build_server_with(
     config: &Config,
+    max_age: Option<Duration>,
     dry_run: bool,
     limit: impl FnOnce(&Path) -> Option<u64>,
 ) -> Option<build_server::PruneOutcome> {
@@ -560,12 +586,7 @@ fn collect_build_server_with(
         Some(build_server::lock(&state, true)?)
     };
     let max_bytes = limit(&state);
-    match build_server::collect(
-        &state,
-        max_bytes,
-        Some(build_server::INPUT_RETENTION),
-        dry_run,
-    ) {
+    match build_server::collect(&state, max_bytes, max_age, dry_run) {
         Ok(outcome) => {
             if outcome.unlisted > 0 {
                 log::warn!(
@@ -1040,17 +1061,57 @@ pub(super) fn sweep_store(config: &Config, retention: &RetentionSettings) -> Swe
     if !config.gc.auto {
         return Sweep::default();
     }
-    let store = config.store_dir();
-    if !store::sweep_is_due(&store, sweep_interval(config, retention)) {
+    let refusal = limits_record::refusal(config, retention);
+    if !automatic_sweep_is_due(config, retention, refusal.is_some()) {
         return Sweep::default();
     }
-    start_sweep_log(&store);
-    let sweep = run_sweep_body(config, retention);
-    if let Err(error) = store::record_sweep(&store) {
+    start_sweep_log(&config.store_dir());
+    #[cfg(test)]
+    if std::env::var_os("MBX_TEST_SWEEP_BODY").is_some() {
+        eprintln!("sweep body entered");
+        let mut command = String::new();
+        std::io::stdin().read_line(&mut command).unwrap();
+        assert_ne!(command.trim(), "panic", "test collector panic");
+    }
+    let sweep = match &refusal {
+        Some(refusal) => run_refused_sweep_body(config, retention, refusal),
+        None => run_sweep_body(config, retention),
+    };
+    if let Err(error) = record_automatic_sweep(config, refusal.is_some()) {
         log::warn!("failed to record the completed sweep: {error}");
     }
-    record_free_space(config);
     sweep
+}
+
+/// Whether an automatic sweep is due, for a process whose sweep would be
+/// `refused` or not.
+///
+/// A refused sweep also waits for the last one like it, which
+/// [`record_automatic_sweep`] keeps apart. Growth does not bring it forward:
+/// growth asks for a collection to the limits, and it does none.
+fn automatic_sweep_is_due(config: &Config, retention: &RetentionSettings, refused: bool) -> bool {
+    let store = config.store_dir();
+    if !refused {
+        return store::sweep_is_due(&store, sweep_interval(config, retention));
+    }
+    let interval = sweep_interval(config, &retention.only_for_free_space());
+    store::sweep_is_due(&store, interval) && store::refused_sweep_is_due(&store, interval)
+}
+
+/// Record that an automatic sweep ended, for the sweeps after it to wait, and
+/// the free space that growth is measured from.
+///
+/// A `refused` sweep did not collect, so it delays only the sweeps that would
+/// be refused too. The sweep of a process that has the config file keeps its
+/// interval, and the growth since the last collection.
+fn record_automatic_sweep(config: &Config, refused: bool) -> Result<()> {
+    let store = config.store_dir();
+    if refused {
+        return store::record_refused_sweep(&store);
+    }
+    let recorded = store::record_sweep(&store);
+    record_free_space(config);
+    recorded
 }
 
 /// Run every collection belonging to one automatic sweep.
@@ -1071,13 +1132,6 @@ fn prune_probe_records(config: &Config) {
 }
 
 pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> Sweep {
-    #[cfg(test)]
-    if std::env::var_os("MBX_TEST_SWEEP_BODY").is_some() {
-        eprintln!("sweep body entered");
-        let mut command = String::new();
-        std::io::stdin().read_line(&mut command).unwrap();
-        assert_ne!(command.trim(), "panic", "test collector panic");
-    }
     let mut sweep = Sweep::default();
     let mut history = sweep_history::Collection::start(config, sweep_history::Trigger::Automatic);
     let build_server =
@@ -1106,8 +1160,11 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
         Some(measured.total())
     });
     let store_budget = store_budget(retention, config.gc.max_bytes, non_store_bytes);
-    history.store_budget =
-        sweep_history::StoreBudget::new(config.gc.max_bytes, store_budget, &history.classes);
+    history.store_budget = Some(sweep_history::StoreBudget::new(
+        config.gc.max_bytes,
+        store_budget,
+        &history.classes,
+    ));
     crate::scheduler::prune_flights(&config.cache_dir);
     crate::scheduler::prune_test_history(&config.cache_dir);
     prune_probe_records(config);
@@ -1154,10 +1211,7 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
     let low_disk = collect_low_disk(config, retention);
     low_disk.add_to(&mut history);
     let low_disk_freed = low_disk.freed_bytes();
-    let low_store_freed = low_disk
-        .store
-        .as_ref()
-        .map_or(0, |outcome| outcome.removed_bytes);
+    let low_store_freed = low_disk.freed_store_bytes();
     let mut report_outcome = outcome;
     if let Some(low_store) = low_disk.store {
         add_gc_outcome(&mut report_outcome, low_store);
@@ -1188,7 +1242,49 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
     );
     warn_if_still_low(config, retention);
     history.record(config, retention);
+    limits_record::settle(config, retention);
     sweep
+}
+
+/// The automatic sweep of a process that has only the default limits, for a
+/// store that a config file sized.
+///
+/// The defaults can be far below the limits of that file, and what they remove
+/// must be compiled again. So nothing goes for a size or an age, nor because
+/// its checkout is gone. Only a short disk still takes what it needs: a full
+/// disk stops each build on it, whoever sized the store.
+fn run_refused_sweep_body(
+    config: &Config,
+    retention: &RetentionSettings,
+    refusal: &limits_record::Refusal,
+) -> Sweep {
+    log::warn!("{refusal}");
+    let mut history = sweep_history::Collection::start(config, sweep_history::Trigger::Automatic);
+    history.refuse(refusal);
+    let low_disk = collect_low_disk(config, &retention.only_for_free_space());
+    low_disk.add_to(&mut history);
+    if low_disk.freed_bytes() > 0
+        && let Some(store_bytes) = stored_bytes(&config.store_dir())
+    {
+        record_holdings(
+            config,
+            store_bytes,
+            NonStoreBytes::measure(config).map(|measured| measured.total()),
+            build_server_holding(None, low_disk.build_server.as_ref()),
+        );
+    }
+    warn_if_still_low(config, retention);
+    history.record(config, retention);
+    Sweep {
+        delta: crate::savings::Delta {
+            freed_target_bytes: low_disk.freed_target_bytes,
+            freed_store_bytes: low_disk.freed_store_bytes(),
+            ..crate::savings::Delta::default()
+        },
+        lines: std::iter::once(refusal.to_string())
+            .chain(low_disk.lines)
+            .collect(),
+    }
 }
 
 /// What the action store holds, or `None` when it cannot be measured.
@@ -1260,17 +1356,24 @@ fn start_sweep_log(store: &Path) {
 /// nothing it does walks the cache.
 /// A collector that cannot be started sweeps in this process instead, as
 /// builds always did, so a machine where spawning fails is still collected.
-pub(super) fn schedule_sweep(config: &Config, retention: &RetentionSettings) {
+/// `spawn` is [`spawn_collector`], and a parameter for the tests.
+pub(super) fn schedule_sweep(
+    config: &Config,
+    retention: &RetentionSettings,
+    spawn: &dyn Fn(&Config) -> Result<()>,
+) {
     if !config.gc.auto {
         return;
     }
     let store = config.store_dir();
-    if !store::sweep_is_due(&store, config.gc.interval.min(LOW_DISK_INTERVAL))
-        || !store::sweep_is_due(&store, sweep_interval(config, retention))
-    {
+    if !store::sweep_is_due(&store, config.gc.interval.min(LOW_DISK_INTERVAL)) {
         return;
     }
-    if let Err(error) = spawn_collector(config) {
+    let refused = limits_record::refusal(config, retention).is_some();
+    if !automatic_sweep_is_due(config, retention, refused) {
+        return;
+    }
+    if let Err(error) = spawn(config) {
         log::debug!("the automatic sweep runs in the foreground: {error:#}");
         if let Err(error) = run_automatic(config, retention) {
             log::warn!("the store was not swept: {error:#}");
@@ -1288,8 +1391,13 @@ pub(super) fn schedule_sweep(config: &Config, retention: &RetentionSettings) {
 /// the shim supplies the real functions and swallows every failure at its
 /// boundary. The collector checks whether a sweep is due under its lock, so
 /// concurrent shims can race here without sweeping in the foreground.
+///
+/// `triggers` are those of the session. `retention` is what this process
+/// loaded, and tells whether the collector would be refused: it gets the same
+/// environment, thus it finds the config file or misses it as this one did.
 pub(crate) fn schedule_sweep_after_compile(
     config: &Config,
+    retention: &RetentionSettings,
     triggers: SweepTriggers,
     disk_space: &dyn Fn(&Path) -> Option<crate::util::DiskSpace>,
     spawn: &dyn Fn(&Config) -> Result<()>,
@@ -1302,6 +1410,7 @@ pub(crate) fn schedule_sweep_after_compile(
     if !store::sweep_is_due(&config.store_dir(), interval) {
         return;
     }
+    let triggers = triggers_unless_refused(config, retention, triggers);
     let cache = disk_space(&config.cache_dir);
     // `None` when the two cannot be compared. A target root that may be a
     // disk of its own is still probed for being short: asking that of one
@@ -1336,7 +1445,31 @@ pub(crate) fn schedule_sweep_after_compile(
     }
 }
 
-pub(crate) fn spawn_collector(config: &Config) -> Result<()> {
+/// What of `triggers` brings a sweep of this process forward.
+///
+/// Growth brings none that would be refused, and nothing does a moment after
+/// one that was: see [`automatic_sweep_is_due`]. The stamp that
+/// [`schedule_sweep_after_compile`] reads does not tell of a refused sweep, so
+/// without this each compilation on a short disk would start a collector.
+fn triggers_unless_refused(
+    config: &Config,
+    retention: &RetentionSettings,
+    triggers: SweepTriggers,
+) -> SweepTriggers {
+    if limits_record::refusal(config, retention).is_none() {
+        return triggers;
+    }
+    let interval = config.gc.interval.min(LOW_DISK_INTERVAL);
+    if !store::refused_sweep_is_due(&config.store_dir(), interval) {
+        return SweepTriggers::default();
+    }
+    SweepTriggers {
+        max_growth_bytes: None,
+        ..triggers
+    }
+}
+
+pub(super) fn spawn_collector(config: &Config) -> Result<()> {
     let executable = std::env::current_exe().wrap_err("failed to locate mbx")?;
     spawn_collector_from(&executable, config)
 }
@@ -1430,15 +1563,15 @@ pub(super) fn run_automatic(config: &Config, retention: &RetentionSettings) -> R
     let previous: std::sync::Arc<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync> =
         std::panic::take_hook().into();
     let chained = std::sync::Arc::clone(&previous);
-    let panic_store = store.clone();
     let panic_config = config.clone();
+    let refused = limits_record::refusal(config, retention).is_some();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = store::record_sweep(&panic_store);
-        // With the stamp, as a sweep that returns leaves them: growth is
-        // measured from whatever this one freed before it stopped, and a
-        // record older than the stamp would keep counting growth the crashed
-        // sweep was started for, and repeat the crash every few minutes.
-        record_free_space(&panic_config);
+        // The stamp and the free space, as a sweep that returns leaves them:
+        // growth is measured from whatever this one freed before it stopped,
+        // and a record older than the stamp would keep counting growth the
+        // crashed sweep was started for, and repeat the crash every few
+        // minutes.
+        let _ = record_automatic_sweep(&panic_config, refused);
         chained(info);
     }));
     let sweep = sweep_store(config, retention);
@@ -1654,6 +1787,8 @@ pub(super) struct LowDiskCollection {
     generated: Option<crate::out_dir::PruneOutcome>,
     pub(super) targets: Option<target::CollectionOutcome>,
     store: Option<store::GcOutcome>,
+    /// What the store held before the first round over it.
+    store_bytes_before: Option<u64>,
     freed_target_bytes: u64,
     short_disks: ShortDisks,
     executables_first: sweep_history::Removed,
@@ -1721,7 +1856,7 @@ fn collect_low_disk_tier(
         collection.short_disks.note(&disk);
         let progressed = match tier {
             LowDiskTier::BuildServer => {
-                collect_low_disk_build_server(config, shortfall, collection)
+                collect_low_disk_build_server(config, retention, shortfall, collection)
             }
             LowDiskTier::Incremental => {
                 collect_low_disk_incremental(config, retention, shortfall, collection)
@@ -1756,6 +1891,7 @@ fn low_disk_for_tier(
 
 fn collect_low_disk_build_server(
     config: &Config,
+    retention: &RetentionSettings,
     shortfall: u64,
     collection: &mut LowDiskCollection,
 ) -> bool {
@@ -1764,7 +1900,8 @@ fn collect_low_disk_build_server(
         return false;
     }
     let mut measured = true;
-    let Some(outcome) = collect_build_server_with(config, false, |state| {
+    let max_age = retention.build_server_max_age;
+    let Some(outcome) = collect_build_server_with(config, max_age, false, |state| {
         let usage = build_server::listable(state).map(|stats| stats.remaining_bytes);
         measured = usage.is_some();
         // Unmeasured, take nothing: collecting to zero would take everything.
@@ -1959,6 +2096,9 @@ fn collect_low_disk_store(
         }
     };
     collection.executables_first.add(&(&swept.detail).into());
+    collection
+        .store_bytes_before
+        .get_or_insert(swept.detail.bytes_before);
     let kept_export_objects = swept.kept_export_objects;
     let kept_export_bytes = swept.kept_export_bytes;
     let export_run_active = swept.export_run_active;
@@ -2067,7 +2207,11 @@ impl LowDiskCollection {
     }
 
     fn add_targets(&mut self, outcome: target::CollectionOutcome) {
-        let mut total = self.targets.take().unwrap_or_default();
+        let Some(total) = &mut self.targets else {
+            // Whole, with what the targets held before the first round.
+            self.targets = Some(outcome);
+            return;
+        };
         total.removed_views = total.removed_views.saturating_add(outcome.removed_views);
         total.removed_bytes = total.removed_bytes.saturating_add(outcome.removed_bytes);
         total.removed_stale_views = total
@@ -2088,7 +2232,6 @@ impl LowDiskCollection {
         total.deleted_files = total.deleted_files.saturating_add(outcome.deleted_files);
         total.remaining_bytes = outcome.remaining_bytes;
         total.remaining_views = outcome.remaining_views;
-        self.targets = Some(total);
     }
 
     /// Count this loop in the history, after the collections before it.
@@ -2109,7 +2252,9 @@ impl LowDiskCollection {
             classes.targets.add(outcome);
         }
         if let Some(outcome) = &self.store {
-            classes.action_store.add(outcome);
+            classes
+                .action_store
+                .add(sweep_history::Pass::from(outcome).over(self.store_bytes_before));
         }
         // After the outcomes: a failed round is the last one of its tier.
         for &(tier, held) in &self.failed {
@@ -2127,10 +2272,14 @@ impl LowDiskCollection {
         }
     }
 
-    fn freed_bytes(&self) -> u64 {
+    fn freed_store_bytes(&self) -> u64 {
         self.store
             .as_ref()
             .map_or(0, |outcome| outcome.removed_bytes)
+    }
+
+    fn freed_bytes(&self) -> u64 {
+        self.freed_store_bytes()
             .saturating_add(self.freed_target_bytes)
     }
 }
@@ -2462,7 +2611,7 @@ fn collect_build_server_first(
     short: &mut ShortDisks,
 ) -> Option<build_server::PruneOutcome> {
     let mut collect = || {
-        collect_build_server_with(config, dry_run, |_| {
+        collect_build_server_with(config, retention.build_server_max_age, dry_run, |_| {
             build_server_limit(config, retention, short)
         })
     };

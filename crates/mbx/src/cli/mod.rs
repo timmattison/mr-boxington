@@ -27,6 +27,7 @@ mod explain;
 mod gc;
 pub(crate) use gc::{schedule_sweep_after_compile, spawn_collector_from};
 pub mod launch;
+mod limits_record;
 mod mascot;
 mod nextest_width;
 mod plain_progress;
@@ -164,6 +165,15 @@ enum Commands {
     /// before all of them, because no build restores them.
     ///
     /// An evicted object is rebuilt when a build needs it again.
+    ///
+    /// A collection that reads a config file records that file and its limits
+    /// in the cache, in `gc/v1/limits.json`. If a later `mbx gc` finds no
+    /// config file, it removes nothing, prints the two paths, and fails,
+    /// because the default limits can be far below yours. To collect with the
+    /// default limits again, give `--max-size`: that run also removes the
+    /// record. `MBX_GC_MAX_SIZE` and `MBX_GC_MAX_TOTAL_SIZE` also count as
+    /// limits of your own: with one of them, `mbx gc` collects, and the record
+    /// stays.
     Gc(gc::GcArgs),
     /// Inspect and manage the local cache.
     ///
@@ -536,6 +546,8 @@ mod dispatch_tests;
 mod exec_tests;
 #[cfg(test)]
 mod gc_tests;
+#[cfg(test)]
+mod limits_record_tests;
 #[cfg(test)]
 mod prefetch_tests;
 #[cfg(test)]

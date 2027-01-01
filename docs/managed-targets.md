@@ -638,7 +638,9 @@ for a custom `target.root` volume. Once those disks have lost more than
 `gc.max_growth_size` since then, the next sweep waits at most five minutes
 after the last one instead of `gc.interval`. As on a short disk, it does not
 wait for a build to finish: a compilation that misses the cache checks when it
-is done and starts collection in the background.
+is done and starts collection in the background. A collection that does not use
+its limits, because it [did not find your config file](#missing-config-file),
+records no free space.
 
 The default is 10% of `gc.max_size`, and at least 5 GiB. A machine that writes
 less than that between sweeps is collected once per `gc.interval`, as before.
@@ -807,6 +809,46 @@ disable collection. `gc.max_size` does not accept `"none"`; the action store
 is always bounded. To stop creating managed targets, see
 [Disable managed targets](#disable-managed-targets).
 
+### When mbx does not find your config file {#missing-config-file}
+
+mbx finds the config file and the cache directory through different variables.
+A process with a temporary `XDG_CONFIG_HOME` and your usual `HOME`, for example
+a child of a test harness, can use your cache and not find the file that sets
+its limits. The default limits can be far below yours, and what they remove must
+be compiled again.
+
+Thus each collection that reads a config file records that file, and the
+`gc.max_size`, `gc.max_total_size`, and `target.max_size` that apply, in
+`gc/v1/limits.json` in the directory `mbx cache dir` prints. `mbx gc --dry-run`
+writes no record. A later collection that finds no config file does not use the
+default limits in that cache:
+
+- A sweep that a build starts removes nothing for a size or an age, and nothing
+  because its checkout is gone. If a disk is
+  [short of free space](#when-the-disk-runs-low), the sweep still frees what the
+  disk needs. The next build prints the reason. This sweep does not delay a
+  sweep that finds the config file.
+- `mbx gc` removes nothing, also on a short disk and with `--rustc-version`. It
+  prints the reason and fails. `mbx gc --dry-run` does the same.
+
+The reason is one line that names the two files and the two solutions:
+
+```text
+there is no config file at /tmp/test-home/mbx/config.toml, but /home/you/.config/mbx/config.toml set the limits of this store, so nothing was removed for a size or an age. To collect with those limits, run mbx with XDG_CONFIG_HOME='/home/you/.config'. To collect with the default limits instead, run `mbx gc --max-size 30.0GiB` in the environment without the config file
+```
+
+If you no longer want the limits of that file, run the `mbx gc --max-size`
+command of that line, with the size that you want. It collects to that size, and
+then removes the record. Later collections without a config file use the default
+limits again, until a collection reads a config file.
+
+A test harness that must not use your cache needs a cache directory of its own.
+Set `MBX_CACHE_DIR` together with `XDG_CONFIG_HOME`.
+
+A process that sets `MBX_GC_MAX_SIZE` or `MBX_GC_MAX_TOTAL_SIZE` has limits of
+its own, thus it collects without a config file and leaves the record as it is. A
+cache with no record is collected to the default limits.
+
 ### Collection is approximate
 
 Object eviction prefers abandoned checkout data, then data that live checkouts
@@ -874,7 +916,9 @@ left the action store only 40 GiB of a `gc.max_total_size` of 100 GiB:
 
 Each line has these fields. All sizes are in bytes, and a size is `null` when mbx
 could not measure it. `removed_count` and `removed_bytes` are `null` when a
-collection of the class failed, because it can remove data before it fails.
+collection of the class failed, because it can remove data before it fails. On a
+line with `refused`, the two sizes of a class are also `null` when the collection
+did not need that class for free disk space.
 
 | Field | Contents |
 | --- | --- |
@@ -883,8 +927,9 @@ collection of the class failed, because it can remove data before it fails.
 | `started`, `finished` | Times in UTC, in ISO 8601 |
 | `trigger` | `automatic` for a sweep that a build started, `explicit` for `mbx gc` |
 | `flags` | For `mbx gc` only: `max_size` and `rustc_version`, each present when you gave the flag |
+| `refused` | Only on the line of a collection that did not use its limits, because it [did not find your config file](#missing-config-file): the reason. `settings` then gives the limits that it did not use |
 | `settings` | The settings that applied: `gc_max_size`, `gc_max_total_size`, `gc_min_free_size`, `target_max_size`, `gc_incremental_max_size`, and `cache_executables`. A limit that is off is `null`. `gc_min_free_size` is the value for the cache disk, and `short_disks` gives the value for each short disk |
-| `store_budget` | `max_bytes` is `--max-size`, or else `gc.max_size`. `applied_bytes` is what `gc.max_total_size` left of that. When the cache disk is in `short_disks`, the collection can take the action store below `applied_bytes` |
+| `store_budget` | `max_bytes` is `--max-size`, or else `gc.max_size`. `applied_bytes` is what `gc.max_total_size` left of that. When the cache disk is in `short_disks`, the collection can take the action store below `applied_bytes`. `null` on a line with `refused` |
 | `store_budget.lowered_by` | What `targets`, `incremental`, and `generated` held when `gc.max_total_size` made `applied_bytes` less than `max_bytes`, and `null` when it did not. A class here with the size `null` leaves the store no budget |
 | `short_disks` | Each disk that had less free space than `gc.min_free_size` asks for: `path`, `free_bytes`, `min_free_bytes`, and `shortfall_bytes`, as the collection first found it |
 | `classes` | `before_bytes`, `after_bytes`, `removed_count`, and `removed_bytes` for each of `action_store`, `targets` (managed targets), `incremental` (learned incremental state), `generated` (generated source trees), and `build_server` (inputs of a [build server](/build-servers)) |
@@ -1003,7 +1048,9 @@ Ordinary directories are cleaned by the same sweeps as everything else:
   the rules below select, and a running program still protects it. A disk that
   holds only an ordinary target directory does not start a low-disk sweep. See
   [When the disk runs low](#when-the-disk-runs-low).
-- `mbx gc`, whenever you run it, whatever `gc.auto` says.
+- `mbx gc`, whenever you run it, whatever `gc.auto` says, unless it refuses to
+  use the default limits in your cache. See
+  [When mbx does not find your config file](#missing-config-file).
 
 A sweep skips a directory that something is using, and takes up what it skipped
 at the next one:

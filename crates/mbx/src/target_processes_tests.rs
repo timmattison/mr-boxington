@@ -3,6 +3,17 @@ use std::path::PathBuf;
 
 const VIEW: &str = "0123456789abcdef";
 
+/// A walk of the process table on a busy machine can take longer than
+/// [`SCAN_LIMIT`]. This limit only stops a walk that never ends.
+const HANG_LIMIT: Duration = Duration::from_secs(600);
+
+/// The scan of a collection, with time for a busy machine.
+#[cfg(target_os = "linux")]
+fn scan_with(views_root: &Path, directories: &[PathBuf]) -> InUse {
+    let deadline = Instant::now() + HANG_LIMIT;
+    scan_all(Path::new(PROC_ROOT), views_root, directories, deadline)
+}
+
 #[test]
 fn a_path_inside_a_view_names_that_view() {
     let root = Path::new("/cache/targets/v1");
@@ -53,7 +64,7 @@ fn a_file_this_process_has_open_marks_its_view() {
     let (_directory, root, view) = view_with_file();
     let _open = std::fs::File::open(view.join("artifact")).unwrap();
 
-    let found = scan(&root);
+    let found = scan_with(&root, &[]);
 
     assert!(found.holds(&view));
     assert!(!found.holds(&root.join("fedcba9876543210")));
@@ -67,8 +78,8 @@ fn a_link_in_the_root_path_is_followed() {
     std::os::unix::fs::symlink(directory.path(), &link).unwrap();
     let _open = std::fs::File::open(view.join("artifact")).unwrap();
 
-    assert!(scan(&link.join("v1")).holds(&link.join("v1").join(VIEW)));
-    assert!(scan(&root).holds(&view));
+    assert!(scan_with(&link.join("v1"), &[]).holds(&link.join("v1").join(VIEW)));
+    assert!(scan_with(&root, &[]).holds(&view));
 }
 
 /// A walk given up for time has not looked at every process, so it cannot
@@ -95,7 +106,7 @@ fn a_walk_given_up_for_time_leaves_every_directory_outside_the_views_in_use() {
         Path::new(PROC_ROOT),
         &root,
         &directories,
-        Instant::now() + SCAN_LIMIT,
+        Instant::now() + HANG_LIMIT,
     );
     assert!(!in_time.holds_directory(&target));
 
@@ -105,7 +116,7 @@ fn a_walk_given_up_for_time_leaves_every_directory_outside_the_views_in_use() {
             &directory.path().join("no-proc"),
             &root,
             &directories,
-            Instant::now() + SCAN_LIMIT,
+            Instant::now() + HANG_LIMIT,
         );
         assert!(!unreadable.holds_directory(&target));
     }
@@ -119,7 +130,7 @@ fn a_walk_given_up_for_time_leaves_every_directory_outside_the_views_in_use() {
 fn a_scan_that_cannot_finish_finds_nothing_in_use() {
     let (directory, root, view) = view_with_file();
     let _open = std::fs::File::open(view.join("artifact")).unwrap();
-    let later = Instant::now() + SCAN_LIMIT;
+    let later = Instant::now() + HANG_LIMIT;
 
     let unreadable = scan_by(&directory.path().join("no-proc"), &root, later);
     let out_of_time = scan_by(Path::new(PROC_ROOT), &root, Instant::now());
@@ -151,7 +162,7 @@ fn unreadable_processes_are_skipped() {
     // Not a process at all.
     std::fs::create_dir_all(proc_root.join("self-ish")).unwrap();
 
-    let found = scan_by(&proc_root, &root, Instant::now() + SCAN_LIMIT);
+    let found = scan_by(&proc_root, &root, Instant::now() + HANG_LIMIT);
 
     assert!(found.holds(&view));
 }
@@ -182,7 +193,7 @@ fn a_mapped_file_marks_its_view() {
     let found = scan_by(
         &directory.path().join("proc"),
         &root,
-        Instant::now() + SCAN_LIMIT,
+        Instant::now() + HANG_LIMIT,
     );
 
     assert!(found.holds(&view));
@@ -219,7 +230,7 @@ fn a_mapped_file_marks_the_plain_target_directory_it_is_in() {
         &directory.path().join("proc"),
         &directory.path().join("no-views"),
         &directories,
-        Instant::now() + SCAN_LIMIT,
+        Instant::now() + HANG_LIMIT,
     );
 
     assert!(found.holds_directory(&target));
@@ -231,7 +242,7 @@ fn a_mapped_file_marks_the_plain_target_directory_it_is_in() {
         &directory.path().join("proc"),
         &directory.path().join("no-views"),
         &directories[1..2],
-        Instant::now() + SCAN_LIMIT,
+        Instant::now() + HANG_LIMIT,
     );
     assert!(!nothing.holds_directory(&target));
 }
@@ -257,7 +268,7 @@ fn a_file_in_a_nested_plain_target_directory_marks_both_directories() {
             &directory.path().join("proc"),
             &directory.path().join("no-views"),
             &directories,
-            Instant::now() + SCAN_LIMIT,
+            Instant::now() + HANG_LIMIT,
         );
         assert!(found.holds_directory(&outer));
         assert!(found.holds_directory(&inner));

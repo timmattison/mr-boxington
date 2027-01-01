@@ -74,12 +74,6 @@ impl InUse {
     }
 }
 
-/// Find the views under `views_root` this user's processes are using.
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn scan(views_root: &Path) -> InUse {
-    scan_with(views_root, &[])
-}
-
 /// Find the views under `views_root`, and those of `directories`, this
 /// user's processes are using, in one walk of the process table.
 pub(crate) fn scan_with(views_root: &Path, directories: &[PathBuf]) -> InUse {
@@ -98,8 +92,7 @@ pub(crate) fn scan_with(views_root: &Path, directories: &[PathBuf]) -> InUse {
     found
 }
 
-/// [`scan`] reading the process table under `proc_root` (Linux only; other
-/// platforms ignore it), giving up at `deadline`.
+/// The views that [`scan_all`] finds in use.
 #[cfg(test)]
 pub(crate) fn scan_by(proc_root: &Path, views_root: &Path, deadline: Instant) -> InUse {
     scan_all(proc_root, views_root, &[], deadline)
