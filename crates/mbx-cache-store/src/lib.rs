@@ -38,6 +38,7 @@ const ACTION_RESULTS_DIR: &str = "action-results/v1";
 const TASK_MANIFESTS_DIR: &str = "task-manifests/v1";
 const CHECKOUTS_DIR: &str = "checkouts/v1";
 const SWEEP_STAMP: &str = "gc/v1/last-sweep";
+const REFUSED_SWEEP_STAMP: &str = "gc/v1/last-refused-sweep";
 const SWEEP_LOCK: &str = "gc/v1/sweep.lock";
 const CHECKOUT_RECORD_VERSION: u8 = 1;
 const BUILD_RECEIPTS_DIR: &str = "build-receipts/v1";
@@ -3607,7 +3608,21 @@ pub fn claim_sweep(store: &Path, interval: Duration) -> Result<bool> {
 /// its lock. Update the marker in place, without truncation or a temporary
 /// file, so an existing marker can still be refreshed on a full disk.
 pub fn record_sweep(store: &Path) -> Result<()> {
-    let path = store.join(SWEEP_STAMP);
+    record_stamp(&store.join(SWEEP_STAMP))
+}
+
+/// Record at the current time a finished sweep that did not use its limits,
+/// because they were not those of the store.
+///
+/// It did not collect, so [`sweep_is_due`] does not count it: a sweep with the
+/// limits of the store comes when it would have come. Only
+/// [`refused_sweep_is_due`] does, for the sweeps that would be refused too.
+/// The caller serializes collectors, as for [`record_sweep`].
+pub fn record_refused_sweep(store: &Path) -> Result<()> {
+    record_stamp(&store.join(REFUSED_SWEEP_STAMP))
+}
+
+fn record_stamp(path: &Path) -> Result<()> {
     std::fs::create_dir_all(path.parent().expect("the sweep stamp has a parent"))?;
     let stamp = std::fs::OpenOptions::new()
         .create(true)
@@ -3626,6 +3641,11 @@ pub fn record_sweep(store: &Path) -> Result<()> {
 /// and record completion with [`record_sweep`] before releasing the lock.
 pub fn sweep_is_due(store: &Path, interval: Duration) -> bool {
     !sweep_stamp_is_fresh(&store.join(SWEEP_STAMP), interval)
+}
+
+/// Whether the interval since the last [`record_refused_sweep`] has passed.
+pub fn refused_sweep_is_due(store: &Path, interval: Duration) -> bool {
+    !sweep_stamp_is_fresh(&store.join(REFUSED_SWEEP_STAMP), interval)
 }
 
 fn sweep_stamp_is_fresh(stamp: &Path, interval: Duration) -> bool {

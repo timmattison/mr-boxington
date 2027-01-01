@@ -1045,11 +1045,11 @@ pub(super) fn sweep_store(config: &Config, retention: &RetentionSettings) -> Swe
     if !config.gc.auto {
         return Sweep::default();
     }
-    let store = config.store_dir();
-    if !store::sweep_is_due(&store, sweep_interval(config, retention)) {
+    let refusal = limits_record::refusal(config, retention);
+    if !automatic_sweep_is_due(config, retention, refusal.is_some()) {
         return Sweep::default();
     }
-    start_sweep_log(&store);
+    start_sweep_log(&config.store_dir());
     #[cfg(test)]
     if std::env::var_os("MBX_TEST_SWEEP_BODY").is_some() {
         eprintln!("sweep body entered");
@@ -1057,15 +1057,45 @@ pub(super) fn sweep_store(config: &Config, retention: &RetentionSettings) -> Swe
         std::io::stdin().read_line(&mut command).unwrap();
         assert_ne!(command.trim(), "panic", "test collector panic");
     }
-    let sweep = match limits_record::refusal(config, retention) {
-        Some(refusal) => run_refused_sweep_body(config, retention, &refusal),
+    let sweep = match &refusal {
+        Some(refusal) => run_refused_sweep_body(config, retention, refusal),
         None => run_sweep_body(config, retention),
     };
-    if let Err(error) = store::record_sweep(&store) {
+    if let Err(error) = record_automatic_sweep(config, refusal.is_some()) {
         log::warn!("failed to record the completed sweep: {error}");
     }
-    record_free_space(config);
     sweep
+}
+
+/// Whether an automatic sweep is due, for a process whose sweep would be
+/// `refused` or not.
+///
+/// A refused sweep also waits for the last one like it, which
+/// [`record_automatic_sweep`] keeps apart. Growth does not bring it forward:
+/// growth asks for a collection to the limits, and it does none.
+fn automatic_sweep_is_due(config: &Config, retention: &RetentionSettings, refused: bool) -> bool {
+    let store = config.store_dir();
+    if !refused {
+        return store::sweep_is_due(&store, sweep_interval(config, retention));
+    }
+    let interval = sweep_interval(config, &retention.only_for_free_space());
+    store::sweep_is_due(&store, interval) && store::refused_sweep_is_due(&store, interval)
+}
+
+/// Record that an automatic sweep ended, for the sweeps after it to wait, and
+/// the free space that growth is measured from.
+///
+/// A `refused` sweep did not collect, so it delays only the sweeps that would
+/// be refused too. The sweep of a process that has the config file keeps its
+/// interval, and the growth since the last collection.
+fn record_automatic_sweep(config: &Config, refused: bool) -> Result<()> {
+    let store = config.store_dir();
+    if refused {
+        return store::record_refused_sweep(&store);
+    }
+    let recorded = store::record_sweep(&store);
+    record_free_space(config);
+    recorded
 }
 
 /// Run every collection belonging to one automatic sweep.
@@ -1315,9 +1345,11 @@ pub(super) fn schedule_sweep(config: &Config, retention: &RetentionSettings) {
         return;
     }
     let store = config.store_dir();
-    if !store::sweep_is_due(&store, config.gc.interval.min(LOW_DISK_INTERVAL))
-        || !store::sweep_is_due(&store, sweep_interval(config, retention))
-    {
+    if !store::sweep_is_due(&store, config.gc.interval.min(LOW_DISK_INTERVAL)) {
+        return;
+    }
+    let refused = limits_record::refusal(config, retention).is_some();
+    if !automatic_sweep_is_due(config, retention, refused) {
         return;
     }
     if let Err(error) = spawn_collector(config) {
@@ -1387,12 +1419,27 @@ pub(crate) fn schedule_sweep_after_compile(
 }
 
 /// What of `triggers` brings a sweep of this process forward.
+///
+/// Growth brings none that would be refused, and nothing does a moment after
+/// one that was: see [`automatic_sweep_is_due`]. The stamp that
+/// [`schedule_sweep_after_compile`] reads does not tell of a refused sweep, so
+/// without this each compilation on a short disk would start a collector.
 pub(crate) fn triggers_unless_refused(
-    _config: &Config,
-    _retention: &RetentionSettings,
+    config: &Config,
+    retention: &RetentionSettings,
     triggers: SweepTriggers,
 ) -> SweepTriggers {
-    triggers
+    if limits_record::refusal(config, retention).is_none() {
+        return triggers;
+    }
+    let interval = config.gc.interval.min(LOW_DISK_INTERVAL);
+    if !store::refused_sweep_is_due(&config.store_dir(), interval) {
+        return SweepTriggers::default();
+    }
+    SweepTriggers {
+        max_growth_bytes: None,
+        ..triggers
+    }
 }
 
 pub(crate) fn spawn_collector(config: &Config) -> Result<()> {
@@ -1489,15 +1536,15 @@ pub(super) fn run_automatic(config: &Config, retention: &RetentionSettings) -> R
     let previous: std::sync::Arc<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync> =
         std::panic::take_hook().into();
     let chained = std::sync::Arc::clone(&previous);
-    let panic_store = store.clone();
     let panic_config = config.clone();
+    let refused = limits_record::refusal(config, retention).is_some();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = store::record_sweep(&panic_store);
-        // With the stamp, as a sweep that returns leaves them: growth is
-        // measured from whatever this one freed before it stopped, and a
-        // record older than the stamp would keep counting growth the crashed
-        // sweep was started for, and repeat the crash every few minutes.
-        record_free_space(&panic_config);
+        // The stamp and the free space, as a sweep that returns leaves them:
+        // growth is measured from whatever this one freed before it stopped,
+        // and a record older than the stamp would keep counting growth the
+        // crashed sweep was started for, and repeat the crash every few
+        // minutes.
+        let _ = record_automatic_sweep(&panic_config, refused);
         chained(info);
     }));
     let sweep = sweep_store(config, retention);
