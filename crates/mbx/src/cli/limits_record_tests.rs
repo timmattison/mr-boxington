@@ -420,3 +420,35 @@ fn a_refused_sweep_of_a_short_disk_takes_the_target_of_a_gone_checkout_first() {
         );
     }
 }
+
+/// A refused sweep has no pass over a class before the one for the free space,
+/// thus that one tells what the class held.
+#[test]
+fn a_refused_sweep_of_a_short_disk_gives_the_size_before_its_removals() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = sized_store(directory.path());
+    store_objects(&config.store_dir(), &[90, 60]);
+    fill_other_classes(&config, directory.path());
+    let before = held(&config);
+    let short = RetentionSettings {
+        min_free: always_short().min_free,
+        ..unconfigured()
+    };
+
+    run_automatic(&config, &short).unwrap();
+
+    let line = &history(&config.store_dir())[0];
+    assert!(line["refused"].is_string(), "{line}");
+    let sizes = |field: &str| {
+        let size =
+            |(class, _): &(&'static str, u64)| (*class, line["classes"][class][field].as_u64());
+        before.iter().map(size).collect::<Vec<_>>()
+    };
+    let known = |held: Vec<(&'static str, u64)>| {
+        held.into_iter()
+            .map(|(class, bytes)| (class, Some(bytes)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sizes("before_bytes"), known(before.clone()));
+    assert_eq!(sizes("after_bytes"), known(held(&config)));
+}
