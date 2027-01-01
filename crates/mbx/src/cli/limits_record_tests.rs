@@ -3,8 +3,8 @@ use super::gc_tests::{
     swept,
 };
 use super::sweep_history_tests::{
-    bytes_on_disk, fill_other_classes, history, incremental_unit, other_classes, store_objects,
-    swept_config,
+    break_class, bytes_on_disk, fill_other_classes, history, incremental_unit, other_classes,
+    store_objects, swept_config,
 };
 use super::*;
 use crate::config::{LimitsSource, MinFree};
@@ -111,6 +111,20 @@ fn an_explicit_collection_that_missed_the_config_file_reaches_no_collector() {
         assert!(after < before, "{class} still holds {after}");
     }
     assert_eq!(refusal_text(&config, None), None, "the record is gone");
+}
+
+/// The other classes were collected to the limits of the file before the sweep
+/// of the store failed.
+#[test]
+fn a_collection_whose_store_sweep_fails_records_its_limits() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = swept_config(directory.path());
+    break_class(&config, "action_store");
+
+    gc::run(&config, None, false, false, None, &configured()).unwrap_err();
+
+    let refusal = refusal_text(&config, None).expect("the store has a record");
+    assert!(refusal.contains(CONFIG_FILE), "{refusal}");
 }
 
 const HOUR: Duration = Duration::from_secs(60 * 60);

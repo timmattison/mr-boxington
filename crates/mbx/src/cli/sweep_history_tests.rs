@@ -298,7 +298,7 @@ fn a_line_gives_what_each_other_class_lost() {
 }
 
 /// Make `class` impossible to list, thus also to measure and to collect.
-fn break_class(config: &Config, class: &str) {
+pub(super) fn break_class(config: &Config, class: &str) {
     let broken = match class {
         "targets" => config.target.root.join("v1"),
         "incremental" => config.cache_dir.join("incremental"),
