@@ -1652,28 +1652,28 @@ async fn a_skipped_request_does_not_renew_its_credentials() {
 
 #[tokio::test]
 async fn a_slow_upload_to_a_bucket_outlasts_the_read_timeout() {
+    use crate::upload_timer::test_server::{IDLE, OnUpload, PACED_BYTES, TestClock, upload_server};
     let mockito = mockito::Server::new_async().await;
-    let read_timeout = Duration::from_secs(2);
+    let clock = TestClock::stop();
     let store = S3RemoteCache::new(S3RemoteCacheConfig {
-        endpoint: Some(crate::upload_timer::test_server::upload_server(
-            crate::upload_timer::test_server::OnUpload::Pace(Duration::from_millis(100)),
-        )),
-        read_timeout,
+        endpoint: Some(upload_server(OnUpload::Pace(clock.clone()))),
+        connect_timeout: IDLE,
+        read_timeout: IDLE,
         ..config(&mockito)
     })
     .unwrap();
-    let payload = vec![7; 48 * 1024 * 1024];
-    let started_at = Instant::now();
+    let payload = vec![7; PACED_BYTES];
+    let upload = BlobUpload {
+        digest: CacheDigest::blake3(&payload),
+        source: BlobSource::Bytes(payload),
+    };
 
-    store
-        .put_blob(&BlobUpload {
-            digest: CacheDigest::blake3(&payload),
-            source: BlobSource::Bytes(payload),
-        })
+    clock
+        .run(async move { store.put_blob(&upload).await })
         .await
         .unwrap();
 
-    assert!(started_at.elapsed() > read_timeout);
+    assert!(clock.elapsed() > IDLE);
 }
 
 #[tokio::test]

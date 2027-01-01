@@ -2130,7 +2130,7 @@ async fn a_skipped_request_does_not_wait_for_its_credential() {
     assert!(is_remote_unreachable(&error), "{error:#}");
 }
 
-use crate::upload_timer::test_server::{OnUpload, upload_server};
+use crate::upload_timer::test_server::{IDLE, OnUpload, PACED_BYTES, TestClock, upload_server};
 
 fn paced_upload_client(base_url: Url, read_timeout: Duration) -> HttpRemoteCache {
     HttpRemoteCache::new(RemoteCacheConfig {
@@ -2149,56 +2149,49 @@ fn paced_upload_client(base_url: Url, read_timeout: Duration) -> HttpRemoteCache
 
 /// Bytes that compression cannot shrink into the socket buffers.
 fn incompressible_payload() -> Vec<u8> {
-    let mut payload = vec![0; 48 * 1024 * 1024];
+    let mut payload = vec![0; PACED_BYTES];
     rand::fill(&mut payload[..]);
     payload
 }
 
 #[tokio::test]
 async fn an_upload_may_take_longer_than_the_read_timeout_while_it_progresses() {
-    let read_timeout = Duration::from_secs(2);
-    let client = paced_upload_client(
-        upload_server(OnUpload::Pace(Duration::from_millis(100))),
-        read_timeout,
-    );
+    let clock = TestClock::stop();
+    let client = paced_upload_client(upload_server(OnUpload::Pace(clock.clone())), IDLE);
     let file = tempfile::NamedTempFile::new().unwrap();
     let payload = incompressible_payload();
     std::fs::write(file.path(), &payload).unwrap();
-    let digest = CacheDigest::blake3(&payload);
-    // The server advertises zstd, so this is the compressed, chunked path.
-    let started_at = Instant::now();
+    let upload = BlobUpload {
+        digest: CacheDigest::blake3(&payload),
+        source: BlobSource::Path(file.path().to_path_buf()),
+    };
 
-    client
-        .put_blob(&BlobUpload {
-            digest,
-            source: BlobSource::Path(file.path().to_path_buf()),
-        })
+    // The server advertises zstd, so this is the compressed, chunked path.
+    clock
+        .run(async move { client.put_blob(&upload).await })
         .await
         .unwrap();
 
-    assert!(started_at.elapsed() > read_timeout);
+    assert!(clock.elapsed() > IDLE);
 }
 
 #[tokio::test]
 async fn a_blob_pack_upload_may_take_longer_than_the_read_timeout() {
-    let read_timeout = Duration::from_secs(2);
-    let client = paced_upload_client(
-        upload_server(OnUpload::Pace(Duration::from_millis(100))),
-        read_timeout,
-    );
+    let clock = TestClock::stop();
+    let client = paced_upload_client(upload_server(OnUpload::Pace(clock.clone())), IDLE);
     let payload = incompressible_payload();
-    let started_at = Instant::now();
+    let upload = BlobUpload {
+        digest: CacheDigest::blake3(&payload),
+        source: BlobSource::Bytes(payload),
+    };
 
-    client
-        .put_blob_pack(&[BlobUpload {
-            digest: CacheDigest::blake3(&payload),
-            source: BlobSource::Bytes(payload),
-        }])
+    clock
+        .run(async move { client.put_blob_pack(&[upload]).await })
         .await
         .unwrap()
         .unwrap();
 
-    assert!(started_at.elapsed() > read_timeout);
+    assert!(clock.elapsed() > IDLE);
 }
 
 #[tokio::test]
@@ -2240,18 +2233,19 @@ async fn a_rejection_whose_body_stalls_keeps_its_status() {
 
 #[tokio::test]
 async fn a_receipt_that_keeps_arriving_may_outlast_the_read_timeout() {
-    let client = paced_upload_client(
-        upload_server(OnUpload::DribbleReceipt(Duration::from_millis(400))),
-        Duration::from_secs(1),
-    );
+    let clock = TestClock::stop();
+    let client = paced_upload_client(upload_server(OnUpload::DribbleReceipt(clock.clone())), IDLE);
     let payload = b"packed".to_vec();
+    let upload = BlobUpload {
+        digest: CacheDigest::blake3(&payload),
+        source: BlobSource::Bytes(payload),
+    };
 
-    client
-        .put_blob_pack(&[BlobUpload {
-            digest: CacheDigest::blake3(&payload),
-            source: BlobSource::Bytes(payload),
-        }])
+    clock
+        .run(async move { client.put_blob_pack(&[upload]).await })
         .await
         .unwrap()
         .unwrap();
+
+    assert!(clock.elapsed() > IDLE);
 }
