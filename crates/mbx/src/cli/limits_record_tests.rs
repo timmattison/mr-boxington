@@ -1,8 +1,10 @@
+use super::gc_tests::{TestCollector, always_short, stale_sweep_store, swept};
 use super::sweep_history_tests::{
     bytes_on_disk, fill_other_classes, history, other_classes, store_objects, swept_config,
 };
 use super::*;
-use crate::config::LimitsSource;
+use crate::config::{LimitsSource, MinFree, SweepTriggers};
+use crate::store;
 use serde_json::Value;
 use std::time::Duration;
 
@@ -74,4 +76,115 @@ fn a_sweep_that_missed_the_config_file_collects_no_class_of_a_sized_store() {
             assert_eq!(line.get("refused"), None);
         }
     }
+}
+
+const HOUR: Duration = Duration::from_secs(60 * 60);
+
+/// A configuration with the usual interval, for a store that a config file
+/// sized.
+fn sized_store(root: &Path) -> Config {
+    let mut config = swept_config(root);
+    config.gc.interval = HOUR;
+    limits_record::settle(&config, &configured());
+    config
+}
+
+/// Whether each collection in the history of `config` was refused.
+fn refused(config: &Config) -> Vec<bool> {
+    history(&config.store_dir())
+        .iter()
+        .map(|line| line.get("refused").is_some())
+        .collect()
+}
+
+#[test]
+fn a_refused_sweep_delays_only_the_sweeps_that_would_be_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = sized_store(directory.path());
+    let store = config.store_dir();
+
+    run_automatic(&config, &unconfigured()).unwrap();
+    run_automatic(&config, &unconfigured()).unwrap();
+
+    assert_eq!(refused(&config), [true], "the second one waits an hour");
+    assert!(store::sweep_is_due(&store, HOUR));
+    assert_eq!(
+        FreeSpace::recorded(&store, &config.target.root),
+        None,
+        "growth is measured from the last sweep that collected"
+    );
+
+    run_automatic(&config, &configured()).unwrap();
+    assert_eq!(refused(&config), [true, false]);
+    assert!(!store::sweep_is_due(&store, HOUR));
+}
+
+/// Growth asks for a collection to the limits, and a refused sweep does none.
+/// The growth would also stay, because that sweep does not measure it again.
+#[test]
+fn a_short_disk_brings_a_refused_sweep_forward_and_growth_does_not() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = sized_store(directory.path());
+    swept(&config.store_dir(), LOW_DISK_INTERVAL * 2, u64::MAX / 2);
+    let grown = |retention| RetentionSettings {
+        max_growth_bytes: Some(1),
+        ..retention
+    };
+
+    run_automatic(&config, &grown(unconfigured())).unwrap();
+    assert_eq!(refused(&config), [false; 0]);
+
+    let short = RetentionSettings {
+        min_free: always_short().min_free,
+        ..unconfigured()
+    };
+    run_automatic(&config, &short).unwrap();
+    assert_eq!(refused(&config), [true]);
+
+    run_automatic(&config, &grown(configured())).unwrap();
+    assert_eq!(refused(&config), [true, false]);
+}
+
+/// A refused sweep leaves the stamp that a compiler shim reads, thus without
+/// this each compilation on a short disk would start one more collector.
+#[test]
+fn a_compilation_starts_no_collector_after_a_refused_sweep() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = sized_store(directory.path());
+    let triggers = SweepTriggers {
+        min_free: Some(MinFree::Bytes(u64::MAX / 2)),
+        max_growth_bytes: Some(1),
+    };
+    let short_only = SweepTriggers {
+        max_growth_bytes: None,
+        ..triggers
+    };
+
+    let here =
+        |retention: &RetentionSettings| triggers_unless_refused(&config, retention, triggers);
+    assert_eq!(here(&configured()), triggers);
+    assert_eq!(here(&unconfigured()), short_only);
+
+    run_automatic(&config, &unconfigured()).unwrap();
+
+    assert_eq!(refused(&config), [true]);
+    assert_eq!(here(&unconfigured()), SweepTriggers::default());
+    assert_eq!(here(&configured()), triggers);
+}
+
+#[test]
+fn a_refused_sweep_that_panics_delays_only_the_sweeps_that_would_be_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let store = stale_sweep_store(root.path());
+    let config = sized_store(root.path());
+    // The child has the default settings, thus no config file.
+    let mut collector = TestCollector::start(root.path(), true);
+    collector.entered();
+    collector.release(b"panic\n");
+    assert!(!collector.wait().success());
+
+    assert!(store::sweep_is_due(&store, HOUR));
+    assert!(!store.join(SWEEP_FREE_SPACE).exists());
+    run_automatic(&config, &unconfigured()).unwrap();
+    assert_eq!(refused(&config), [false; 0], "the next one waits its turn");
 }

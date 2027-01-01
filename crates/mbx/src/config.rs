@@ -1969,7 +1969,9 @@ impl Config {
         Ok((config, settings))
     }
 
-    fn load_from_environment() -> Result<(Self, CliSettings)> {
+    /// Load the configuration with the settings that only mbx reads, without
+    /// the notices that [`Self::load_for_cli`] gives.
+    pub(crate) fn load_from_environment() -> Result<(Self, CliSettings)> {
         let env = EnvLayer::from_process();
         let file = config_file_path().map(GlobalFile::at);
         Self::from_layers_for_cli(&env, file.as_ref())

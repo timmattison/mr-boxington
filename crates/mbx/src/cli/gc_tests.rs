@@ -413,7 +413,7 @@ fn grown_past_limit(max_growth_bytes: u64) -> SweepTriggers {
 
 /// Leave the store as a sweep that finished `ago` would have, with `free` on
 /// the cache disk at the time.
-fn swept(store: &Path, ago: Duration, free: u64) {
+pub(super) fn swept(store: &Path, ago: Duration, free: u64) {
     store::record_sweep(store).unwrap();
     std::fs::OpenOptions::new()
         .write(true)
@@ -1773,10 +1773,10 @@ fn automatic_collector_subprocess() {
     run_automatic(&config, &RetentionSettings::default()).unwrap();
 }
 
-struct TestCollector(std::process::Child);
+pub(super) struct TestCollector(std::process::Child);
 
 impl TestCollector {
-    fn start(root: &Path, abort: bool) -> Self {
+    pub(super) fn start(root: &Path, abort: bool) -> Self {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args([
@@ -1799,7 +1799,7 @@ impl TestCollector {
     ///
     /// Bounded so that a collector which deadlocks before the body fails the
     /// test instead of hanging the suite.
-    fn entered(&mut self) {
+    pub(super) fn entered(&mut self) {
         use std::io::BufRead as _;
         let stderr = self.0.stderr.take().unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -1815,7 +1815,7 @@ impl TestCollector {
     }
 
     /// Wait, at most a minute, for the collector to exit.
-    fn wait(&mut self) -> std::process::ExitStatus {
+    pub(super) fn wait(&mut self) -> std::process::ExitStatus {
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(status) = self.0.try_wait().unwrap() {
@@ -1829,7 +1829,7 @@ impl TestCollector {
         }
     }
 
-    fn release(&mut self, command: &[u8]) {
+    pub(super) fn release(&mut self, command: &[u8]) {
         use std::io::Write as _;
         self.0.stdin.take().unwrap().write_all(command).unwrap();
     }
@@ -1842,7 +1842,7 @@ impl Drop for TestCollector {
     }
 }
 
-fn stale_sweep_store(root: &Path) -> PathBuf {
+pub(super) fn stale_sweep_store(root: &Path) -> PathBuf {
     let config = super::cargo_tests::managed_target_config(root);
     let store = config.store_dir();
     store::record_sweep(&store).unwrap();

@@ -25,7 +25,7 @@ mod elsewhere;
 mod exec;
 mod explain;
 mod gc;
-pub(crate) use gc::{schedule_sweep_after_compile, spawn_collector_from};
+pub(crate) use gc::{schedule_sweep_after_compile, spawn_collector_from, triggers_unless_refused};
 pub mod launch;
 mod limits_record;
 mod mascot;

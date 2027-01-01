@@ -1050,6 +1050,13 @@ pub(super) fn sweep_store(config: &Config, retention: &RetentionSettings) -> Swe
         return Sweep::default();
     }
     start_sweep_log(&store);
+    #[cfg(test)]
+    if std::env::var_os("MBX_TEST_SWEEP_BODY").is_some() {
+        eprintln!("sweep body entered");
+        let mut command = String::new();
+        std::io::stdin().read_line(&mut command).unwrap();
+        assert_ne!(command.trim(), "panic", "test collector panic");
+    }
     let sweep = match limits_record::refusal(config, retention) {
         Some(refusal) => run_refused_sweep_body(config, retention, &refusal),
         None => run_sweep_body(config, retention),
@@ -1079,13 +1086,6 @@ fn prune_probe_records(config: &Config) {
 }
 
 pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> Sweep {
-    #[cfg(test)]
-    if std::env::var_os("MBX_TEST_SWEEP_BODY").is_some() {
-        eprintln!("sweep body entered");
-        let mut command = String::new();
-        std::io::stdin().read_line(&mut command).unwrap();
-        assert_ne!(command.trim(), "panic", "test collector panic");
-    }
     let mut sweep = Sweep::default();
     let mut history = sweep_history::Collection::start(config, sweep_history::Trigger::Automatic);
     let build_server =
@@ -1384,6 +1384,15 @@ pub(crate) fn schedule_sweep_after_compile(
     if let Err(error) = spawn(config) {
         log::debug!("the collector could not be started after a compilation: {error:#}");
     }
+}
+
+/// What of `triggers` brings a sweep of this process forward.
+pub(crate) fn triggers_unless_refused(
+    _config: &Config,
+    _retention: &RetentionSettings,
+    triggers: SweepTriggers,
+) -> SweepTriggers {
+    triggers
 }
 
 pub(crate) fn spawn_collector(config: &Config) -> Result<()> {
