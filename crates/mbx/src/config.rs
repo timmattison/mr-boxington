@@ -1132,8 +1132,12 @@ struct RawHttp {
     /// that, the clock restarts whenever response bytes arrive: a long
     /// download keeps going while data flows and fails only after this long
     /// with none. Blob uploads work the same way in the other direction: they
-    /// may take any length of time while the server keeps accepting data, and
-    /// fail after this long without it accepting more or answering.
+    /// may take any length of time while the connection keeps taking data, and
+    /// fail after this long without it taking more or the server answering.
+    /// The last few MiB of an upload can wait in the system's network buffers,
+    /// and mbx cannot see those drain. If that takes longer than this on a slow
+    /// link, a healthy upload fails with `upload made no progress`. Raise this
+    /// setting for such a link.
     /// `http.download_timeout` caps a whole blob download, retries included.
     /// A connection to a remote cache gets a tenth less than this to open, and
     /// at most one second less, so that one which never opens is reported as a

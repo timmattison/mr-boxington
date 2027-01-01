@@ -607,8 +607,14 @@ blob. Raise it if a slow link makes large artifacts run out of time before
 their retries are spent.
 
 `MBX_HTTP_TIMEOUT` does not limit how long a blob upload takes. An upload over
-a slow link keeps going while the server accepts data, and fails only after that
-long without it accepting more or answering.
+a slow link keeps going while the connection takes data, and fails only after
+that long without it taking more or the server answering.
+
+The last few MiB of an upload can wait in the system's network buffers, and mbx
+cannot see those drain. If that takes longer than `MBX_HTTP_TIMEOUT`, a healthy
+upload fails with `upload made no progress for 30s`. At the default of 30
+seconds, 6 MiB in the buffers need a link of about 1.7 Mbit/s. Raise
+`MBX_HTTP_TIMEOUT` for a slower link.
 
 The download deadline applies per object. `MBX_HTTP_READ_STALL_BUDGET` limits
 the cumulative time spent on failed blob downloads in a session, whatever made
