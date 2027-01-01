@@ -1567,7 +1567,7 @@ pub(crate) struct RetentionSettings {
     /// target's lockfile no longer lists ahead of `target_max_age`.
     pub target_prune_outdated_dependencies: bool,
     /// Whether each collection removes the managed targets of checkouts that
-    /// are gone. If not, they go only for a size limit.
+    /// are gone. If not, they go only for a size limit, before all others.
     pub target_prune_abandoned: bool,
     pub incremental_max_bytes: Option<u64>,
     pub incremental_max_age: Option<Duration>,

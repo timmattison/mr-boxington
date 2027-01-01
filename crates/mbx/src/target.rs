@@ -2231,7 +2231,7 @@ pub(crate) struct EarlyRemoval {
     /// Remove units of dependency versions the lockfile no longer lists.
     pub outdated_dependencies: bool,
     /// Remove the targets of checkouts that are gone. If not, they go only for
-    /// the size limit.
+    /// the size limit, before all others.
     pub abandoned_targets: bool,
 }
 
@@ -2626,10 +2626,13 @@ fn collect_with(
         entries.sort_by_key(|entry| entry.2);
         let mut candidates: Vec<_> = entries
             .iter()
-            .filter(|entry| !selected.contains(&entry.0) && entry.5 != Standing::Keep)
+            .filter(|(path, _, _, _, live, standing, ..)| {
+                !selected.contains(path) && (!live || *standing != Standing::Keep)
+            })
             .collect();
-        // Stable, so each standing stays oldest-first.
-        candidates.sort_by_key(|entry| entry.5);
+        // Stable, so each standing stays oldest-first. A checkout that is gone
+        // needs its target least, whatever its standing.
+        candidates.sort_by_key(|(_, _, _, _, live, standing, ..)| (*live, *standing));
         for entry in candidates {
             if remaining <= max_bytes {
                 break;
