@@ -1105,7 +1105,9 @@ struct RawGc {
     /// much less, the wait for the next automatic sweep is capped at five
     /// minutes, the same as below `gc.min_free_size`, and a compilation that
     /// misses the cache can start it before its build ends. That sweep
-    /// collects to the usual budgets and no further.
+    /// collects to the usual budgets and no further. A collection that does not
+    /// use its limits, because it did not find the config file that set those of
+    /// the cache, records no free space.
     ///
     /// The measure is free space, not the cache's own size: it counts managed
     /// targets, incremental state, and the action store alike, but also

@@ -638,7 +638,9 @@ for a custom `target.root` volume. Once those disks have lost more than
 `gc.max_growth_size` since then, the next sweep waits at most five minutes
 after the last one instead of `gc.interval`. As on a short disk, it does not
 wait for a build to finish: a compilation that misses the cache checks when it
-is done and starts collection in the background.
+is done and starts collection in the background. A collection that does not use
+its limits, because it [did not find your config file](#missing-config-file),
+records no free space.
 
 The default is 10% of `gc.max_size`, and at least 5 GiB. A machine that writes
 less than that between sweeps is collected once per `gc.interval`, as before.
@@ -1046,7 +1048,9 @@ Ordinary directories are cleaned by the same sweeps as everything else:
   the rules below select, and a running program still protects it. A disk that
   holds only an ordinary target directory does not start a low-disk sweep. See
   [When the disk runs low](#when-the-disk-runs-low).
-- `mbx gc`, whenever you run it, whatever `gc.auto` says.
+- `mbx gc`, whenever you run it, whatever `gc.auto` says. Without `--max-size`,
+  it cleans nothing when it
+  [does not find your config file](#missing-config-file).
 
 A sweep skips a directory that something is using, and takes up what it skipped
 at the next one:
