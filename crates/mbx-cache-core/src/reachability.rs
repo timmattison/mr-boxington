@@ -502,12 +502,17 @@ pub(crate) mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_connection_that_timed_out_is_described_as_one() {
-        let error = client().get(hanging_url().await).send().await.unwrap_err();
-        assert!(error.is_connect(), "{error:?}");
-        assert_eq!(root_cause(&error), "timed out while connecting");
-
         let error = client().get(refusing_url()).send().await.unwrap_err();
         assert!(root_cause(&error).contains("refused"), "{error:?}");
+
+        let url = hanging_url().await;
+        // A busy machine can hold this thread until both timeouts are due. A
+        // stopped clock moves only to its next timer, so the connect timeout
+        // fires alone. `hanging_url` and a refusal need the real clock.
+        tokio::time::pause();
+        let error = client().get(url).send().await.unwrap_err();
+        assert!(error.is_connect(), "{error:?}");
+        assert_eq!(root_cause(&error), "timed out while connecting");
     }
 
     /// Send one request to `url` through `reachability`.
