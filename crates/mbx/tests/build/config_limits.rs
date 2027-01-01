@@ -189,7 +189,8 @@ fn a_collection_that_read_a_config_file_records_its_limits() {
     assert_success(&store.gc("configured", &["--dry-run"]));
     assert_eq!(store.limits_record(), None, "a dry run changes no file");
 
-    for args in [&[][..], &["--automatic"]] {
+    // A size on the command line is for one collection.
+    for args in [&[][..], &["--automatic"], &["--max-size", "650GiB"]] {
         let _ = std::fs::remove_file(store.state("limits.json"));
         assert_success(&store.gc("configured", args));
         assert_eq!(
@@ -352,6 +353,38 @@ fn a_stated_size_collects_a_sized_store_and_returns_it_to_the_defaults() {
     assert_eq!(store.last_collection().get("refused"), None);
 }
 
+/// The command did what it was asked, but later sweeps will not.
+#[test]
+fn a_record_that_cannot_be_removed_is_a_warning() {
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        // No permission stops this account.
+        return;
+    }
+    let store = SizedStore::new();
+    assert_success(&store.gc("configured", &[]));
+    let permit = |mode| {
+        let permissions = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(store.state(""), permissions).unwrap();
+    };
+
+    permit(0o555);
+    let output = store.gc("unconfigured", &["--max-size", "30GiB"]);
+    permit(0o755);
+
+    assert_success(&output);
+    assert!(!store.object.exists());
+    assert!(store.limits_record().is_some());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let record = store.state("limits.json").display().to_string();
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains(&record) && line.contains("Delete that file")),
+        "{stderr}"
+    );
+}
+
 /// A limit in the environment is as much a decision as one in a file.
 #[test]
 fn a_collection_with_a_limit_in_its_environment_collects_a_sized_store() {
@@ -360,6 +393,11 @@ fn a_collection_with_a_limit_in_its_environment_collects_a_sized_store() {
         (&[][..], ("MBX_GC_MAX_SIZE", "700GiB"), [true, false, false]),
         (
             &["--automatic"],
+            ("MBX_GC_MAX_SIZE", "700GiB"),
+            [true, false, false],
+        ),
+        (
+            &["--max-size", "650GiB"],
             ("MBX_GC_MAX_SIZE", "700GiB"),
             [true, false, false],
         ),
@@ -385,5 +423,59 @@ fn a_collection_with_a_limit_in_its_environment_collects_a_sized_store() {
         assert_eq!(store.holds(), holds, "{args:?} {limit:?}");
         assert_eq!(store.last_collection().get("refused"), None);
         assert_eq!(store.limits_record(), limits, "{args:?} {limit:?}");
+    }
+}
+
+#[test]
+fn a_store_that_no_config_file_sized_is_collected_to_the_defaults() {
+    for args in [&[][..], &["--automatic"]] {
+        let store = SizedStore::new();
+        store.abandon();
+
+        assert_success(&store.gc("unconfigured", args));
+
+        assert_eq!(store.holds(), [false; 3], "{args:?}");
+        assert_eq!(store.last_collection().get("refused"), None, "{args:?}");
+        assert_eq!(store.limits_record(), None, "{args:?}");
+    }
+}
+
+/// An unreadable record must not stop each collection of the store.
+#[test]
+fn an_unreadable_record_is_no_record() {
+    let store = SizedStore::new();
+    store.abandon();
+    std::fs::create_dir_all(store.state("")).unwrap();
+    std::fs::write(store.state("limits.json"), "not a record").unwrap();
+
+    let output = store.gc_with("unconfigured", &[], &[("MBX_LOG", "mbx::cli=debug")]);
+
+    assert_success(&output);
+    assert_eq!(store.holds(), [false; 3]);
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(log.contains("limits.json"), "{log}");
+}
+
+#[test]
+fn a_config_file_with_limits_below_the_recorded_ones_applies() {
+    for args in [&[][..], &["--automatic"]] {
+        let store = SizedStore::new();
+        assert_success(&store.gc("configured", args));
+        assert_eq!(store.holds(), [true; 3]);
+        store.abandon();
+        std::fs::write(
+            store.path("configured/mbx/config.toml"),
+            "[gc]\nmax_size = \"1GiB\"\n\n[target]\nmax_size = \"2GiB\"\n",
+        )
+        .unwrap();
+
+        assert_success(&store.gc("configured", args));
+
+        assert_eq!(store.holds(), [false; 3], "{args:?}");
+        assert_eq!(store.last_collection().get("refused"), None, "{args:?}");
+        let record = store.limits_record().unwrap();
+        assert_eq!(record["gc_max_size"], GIB, "{args:?}");
+        assert_eq!(record["gc_max_total_size"], serde_json::Value::Null);
+        assert_eq!(record["target_max_size"], 2 * GIB, "{args:?}");
     }
 }

@@ -1,4 +1,6 @@
-use super::gc_tests::{TestCollector, always_short, stale_sweep_store, swept};
+use super::gc_tests::{
+    TestCollector, always_short, has_outputs, low_disk_view, stale_sweep_store, swept,
+};
 use super::sweep_history_tests::{
     bytes_on_disk, fill_other_classes, history, other_classes, store_objects, swept_config,
 };
@@ -187,4 +189,82 @@ fn a_refused_sweep_that_panics_delays_only_the_sweeps_that_would_be_refused() {
     assert!(!store.join(SWEEP_FREE_SPACE).exists());
     run_automatic(&config, &unconfigured()).unwrap();
     assert_eq!(refused(&config), [false; 0], "the next one waits its turn");
+}
+
+/// What a collection in `config` says when it looked for its config file at
+/// `looked_for`, or `None` when it can use its limits.
+fn refusal_text(config: &Config, looked_for: Option<&str>) -> Option<String> {
+    let retention = RetentionSettings {
+        limits_source: LimitsSource::Defaults {
+            looked_for: looked_for.map(Into::into),
+        },
+        ..RetentionSettings::default()
+    };
+    limits_record::refusal(config, &retention).map(|refusal| refusal.to_string())
+}
+
+#[test]
+fn a_refusal_gives_the_step_for_what_this_process_missed() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = sized_store(directory.path());
+    let advice = if cfg!(windows) {
+        "run mbx where it finds that file."
+    } else {
+        "run mbx with XDG_CONFIG_HOME=\"/home/me/.config\"."
+    };
+
+    for (looked_for, start, step) in [
+        (
+            Some("/tmp/test/mbx/config.toml"),
+            "there is no config file at /tmp/test/mbx/config.toml, but ",
+            advice,
+        ),
+        (None, "there is no config directory, but ", advice),
+        // The variables are correct, thus they get no advice.
+        (Some(CONFIG_FILE), CONFIG_FILE, "restore that file."),
+    ] {
+        let text = refusal_text(&config, looked_for).unwrap();
+        assert!(text.starts_with(start), "{text}");
+        assert!(text.contains(CONFIG_FILE), "{text}");
+        assert!(text.contains(step), "{text}");
+        assert!(text.contains("`mbx gc --max-size "), "{text}");
+        assert_eq!(text.lines().count(), 1, "{text}");
+    }
+}
+
+#[test]
+fn a_record_that_names_no_config_file_refuses_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = sized_store(directory.path());
+    let record = config.store_dir().join("gc/v1/limits.json");
+    assert!(refusal_text(&config, None).is_some());
+
+    for contents in ["", "not a record", "{}", r#"{"config_file":""}"#] {
+        std::fs::write(&record, contents).unwrap();
+        assert_eq!(refusal_text(&config, None), None, "{contents}");
+    }
+    // A later version can add a field.
+    std::fs::write(&record, r#"{"config_file":"/etc/mbx.toml","new":1}"#).unwrap();
+    assert!(refusal_text(&config, None).is_some());
+}
+
+#[test]
+fn a_refused_sweep_of_a_short_disk_takes_only_what_the_disk_needs() {
+    for (retention, newer_stays) in [
+        (unconfigured().only_for_free_space(), true),
+        (unconfigured(), false),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let config = super::cargo_tests::managed_target_config(directory.path());
+        let [older, newer] = [("older", 1), ("newer", 2)].map(|(name, updated_secs)| {
+            let files = [("artifact", 64)];
+            low_disk_view(&config, directory.path(), name, updated_secs, &files, false)
+        });
+
+        let mut collection = LowDiskCollection::default();
+        collect_low_disk_targets(&config, &retention, 1, &mut collection);
+
+        assert!(!has_outputs(&older));
+        assert_eq!(has_outputs(&newer), newer_stays);
+    }
 }

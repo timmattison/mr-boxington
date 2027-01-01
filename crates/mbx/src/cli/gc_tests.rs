@@ -2061,7 +2061,7 @@ fn configured_session_count_reaches_gc_and_dry_run() {
 }
 
 // Collection may leave an empty placeholder; old outputs must be gone.
-fn has_outputs(path: &std::path::Path) -> bool {
+pub(super) fn has_outputs(path: &std::path::Path) -> bool {
     if path.is_file() {
         return true;
     }
