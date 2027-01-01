@@ -2,11 +2,13 @@ use super::gc_tests::{
     TestCollector, always_short, has_outputs, low_disk_view, stale_sweep_store, swept,
 };
 use super::sweep_history_tests::{
-    bytes_on_disk, fill_other_classes, history, other_classes, store_objects, swept_config,
+    bytes_on_disk, fill_other_classes, history, incremental_unit, other_classes, store_objects,
+    swept_config,
 };
 use super::*;
 use crate::config::{LimitsSource, MinFree, SweepTriggers};
 use crate::store;
+use crate::test_disk::TestDisk;
 use serde_json::Value;
 use std::time::Duration;
 
@@ -248,23 +250,56 @@ fn a_record_that_names_no_config_file_refuses_nothing() {
     assert!(refusal_text(&config, None).is_some());
 }
 
+/// Two things of `class` in a cache at `root`, the one used the longest ago
+/// first. Each of them is past the ages of [`unconfigured`].
+fn two_expired(class: &str, config: &Config, root: &Path) -> [PathBuf; 2] {
+    let used = [1_u32, 2];
+    match class {
+        "incremental" => {
+            used.map(|used| incremental_unit(config, root, &used.to_string(), 64, used.into()))
+        }
+        "generated" => used.map(|used| {
+            let name = used.to_string().repeat(64);
+            let tree = config.cache_dir.join(crate::out_dir::ROOT).join(name);
+            std::fs::create_dir_all(&tree).unwrap();
+            std::fs::write(tree.join("generated.rs"), [0; 64]).unwrap();
+            let used = filetime::FileTime::from_unix_time(used.into(), 0);
+            crate::filetime_compat::set_file_mtime(&tree, used).unwrap();
+            tree
+        }),
+        "targets" => used.map(|used| {
+            let files = [("artifact", 64)];
+            low_disk_view(config, root, &used.to_string(), used.into(), &files, false)
+        }),
+        _ => unreachable!("{class}"),
+    }
+}
+
+/// The default ages of a sweep that missed the config file are not those of the
+/// store, thus they remove nothing beside what the disk needs.
 #[test]
 fn a_refused_sweep_of_a_short_disk_takes_only_what_the_disk_needs() {
-    for (retention, newer_stays) in [
-        (unconfigured().only_for_free_space(), true),
-        (unconfigured(), false),
-    ] {
+    for class in ["incremental", "generated", "targets"] {
         let directory = tempfile::tempdir().unwrap();
-        let config = super::cargo_tests::managed_target_config(directory.path());
-        let [older, newer] = [("older", 1), ("newer", 2)].map(|(name, updated_secs)| {
-            let files = [("artifact", 64)];
-            low_disk_view(&config, directory.path(), name, updated_secs, &files, false)
+        let config = sized_store(directory.path());
+        let things = two_expired(class, &config, directory.path());
+        // One byte short until one of the two is gone.
+        let _disk = TestDisk::with_available({
+            let things = things.clone();
+            move || things.iter().filter(|thing| !has_outputs(thing)).count() as u64
         });
+        let retention = RetentionSettings {
+            min_free: Some(MinFree::Bytes(1)),
+            ..unconfigured()
+        };
 
-        let mut collection = LowDiskCollection::default();
-        collect_low_disk_targets(&config, &retention, 1, &mut collection);
+        run_automatic(&config, &retention).unwrap();
 
-        assert!(!has_outputs(&older));
-        assert_eq!(has_outputs(&newer), newer_stays);
+        assert_eq!(refused(&config), [true], "{class}");
+        assert_eq!(
+            things.map(|thing| has_outputs(&thing)),
+            [false, true],
+            "{class}"
+        );
     }
 }

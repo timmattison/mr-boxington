@@ -52,6 +52,8 @@ mod target_plain;
 mod target_processes;
 mod target_seed;
 mod target_units;
+#[cfg(test)]
+mod test_disk;
 #[doc(hidden)]
 pub mod tui;
 #[doc(hidden)]

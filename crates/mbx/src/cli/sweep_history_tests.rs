@@ -204,17 +204,29 @@ pub(super) fn other_classes(config: &Config) -> [(&'static str, u64); 4] {
 /// Learned incremental state of `bytes` bytes and its bookkeeping, for a
 /// checkout in `root`.
 fn incremental_session(config: &Config, root: &Path, bytes: usize) {
+    incremental_unit(config, root, "unit", bytes, 1);
+}
+
+/// The learned incremental state of the unit `name`, last used at the Unix time
+/// `used`. All units are of one checkout in `root`.
+pub(super) fn incremental_unit(
+    config: &Config,
+    root: &Path,
+    name: &str,
+    bytes: usize,
+    used: i64,
+) -> PathBuf {
     let workspace = root.join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let checkout =
         crate::incremental::touch(&config.cache_dir.join("incremental"), &workspace).unwrap();
-    let session = checkout
-        .directory
-        .join("blake3/unit/widget-0abc/s-1-a-finished");
+    let unit = checkout.directory.join("blake3").join(name);
+    let session = unit.join("widget-0abc/s-1-a-finished");
     std::fs::create_dir_all(&session).unwrap();
     std::fs::write(session.join("dep-graph.bin"), vec![0; bytes]).unwrap();
-    crate::filetime_compat::set_file_mtime(&session, filetime::FileTime::from_unix_time(1, 0))
+    crate::filetime_compat::set_file_mtime(&session, filetime::FileTime::from_unix_time(used, 0))
         .unwrap();
+    unit
 }
 
 /// Something that [`retention_under_other_classes`] removes in each class but
