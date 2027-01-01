@@ -284,7 +284,7 @@ fn a_refusal_gives_the_step_for_what_this_process_missed() {
     let advice = if cfg!(windows) {
         "run mbx where it finds that file."
     } else {
-        "run mbx with XDG_CONFIG_HOME=\"/home/me/.config\"."
+        "run mbx with XDG_CONFIG_HOME='/home/me/.config'."
     };
 
     for (looked_for, start, step) in [
@@ -303,6 +303,39 @@ fn a_refusal_gives_the_step_for_what_this_process_missed() {
         assert!(text.contains(step), "{text}");
         assert!(text.contains("`mbx gc --max-size "), "{text}");
         assert_eq!(text.lines().count(), 1, "{text}");
+    }
+}
+
+/// A person copies the advice into a shell. The record has U+FFFD in place of
+/// what is not valid text, and that directory does not exist.
+#[test]
+fn the_directory_in_the_advice_is_one_word_of_a_shell() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = swept_config(directory.path());
+    let elsewhere = "run mbx where it finds that file.";
+
+    for (config_home, step) in [
+        (
+            "/home/$USER/`id` \"a\\b\"",
+            "run mbx with XDG_CONFIG_HOME='/home/$USER/`id` \"a\\b\"'.",
+        ),
+        (
+            "/home/o'neil",
+            r"run mbx with XDG_CONFIG_HOME='/home/o'\''neil'.",
+        ),
+        ("/home/caf\u{fffd}", elsewhere),
+    ] {
+        let file = LimitsSource::File(Path::new(config_home).join("mbx/config.toml"));
+        let retention = RetentionSettings {
+            limits_source: file,
+            ..configured()
+        };
+        limits_record::settle(&config, &retention);
+
+        let text = refusal_text(&config, None).unwrap();
+
+        let step = if cfg!(windows) { elsewhere } else { step };
+        assert!(text.contains(step), "no {step} in: {text}");
     }
 }
 

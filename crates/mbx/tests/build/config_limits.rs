@@ -142,7 +142,7 @@ impl SizedStore {
             self.path("configured/mbx/config.toml")
                 .display()
                 .to_string(),
-            format!("XDG_CONFIG_HOME=\"{}\"", self.path("configured").display()),
+            format!("XDG_CONFIG_HOME='{}'", self.path("configured").display()),
             "`mbx gc --max-size ".to_owned(),
         ] {
             assert!(text.contains(&part), "no {part} in: {text}");
