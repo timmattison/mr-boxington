@@ -1530,6 +1530,8 @@ async fn an_endpoint_whose_connections_hang_stops_being_asked() {
         retries: 0,
     })
     .unwrap();
+    // As there: the clock moves only to the next timer.
+    tokio::time::pause();
     let action = CacheDigest::blake3(b"an action nobody can serve");
 
     for _ in 0..2 {

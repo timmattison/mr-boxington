@@ -1901,6 +1901,10 @@ async fn a_cache_server_whose_connections_hang_stops_being_asked() {
         retries: 0,
     })
     .unwrap();
+    // The two timeouts are 30 ms apart, and a busy machine can hold this thread
+    // for longer than that. A stopped clock moves only to its next timer, so
+    // the shorter one fires alone. `hanging_url` needs the real clock.
+    tokio::time::pause();
     let action = CacheDigest::blake3(b"an action nobody can serve");
 
     for _ in 0..2 {
