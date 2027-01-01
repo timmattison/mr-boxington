@@ -1,5 +1,6 @@
 use super::gc_tests::{
-    TestCollector, always_short, has_outputs, low_disk_view, stale_sweep_store, swept,
+    TestCollector, always_short, build_server_input, has_outputs, low_disk_view, stale_sweep_store,
+    swept,
 };
 use super::sweep_history_tests::{
     bytes_on_disk, fill_other_classes, history, incremental_unit, other_classes, store_objects,
@@ -267,19 +268,32 @@ fn two_expired(class: &str, config: &Config, root: &Path) -> [PathBuf; 2] {
             crate::filetime_compat::set_file_mtime(&tree, used).unwrap();
             tree
         }),
-        "targets" => used.map(|used| {
+        "targets" | "targets of gone checkouts" => used.map(|used| {
             let files = [("artifact", 64)];
-            low_disk_view(config, root, &used.to_string(), used.into(), &files, false)
+            let gone = class != "targets";
+            low_disk_view(config, root, &used.to_string(), used.into(), &files, gone)
+        }),
+        "build_server" => used.map(|used| {
+            let ago = crate::build_server::inputs::INPUT_RETENTION + HOUR / used;
+            build_server_input(config, &format!("aa-{used}"), 64, ago)
         }),
         _ => unreachable!("{class}"),
     }
 }
 
 /// The default ages of a sweep that missed the config file are not those of the
-/// store, thus they remove nothing beside what the disk needs.
+/// store, thus they remove nothing beside what the disk needs. Nor does a
+/// checkout that is gone.
 #[test]
 fn a_refused_sweep_of_a_short_disk_takes_only_what_the_disk_needs() {
-    for class in ["incremental", "generated", "targets"] {
+    let classes = [
+        "build_server",
+        "incremental",
+        "generated",
+        "targets",
+        "targets of gone checkouts",
+    ];
+    let stays = classes.map(|class| {
         let directory = tempfile::tempdir().unwrap();
         let config = sized_store(directory.path());
         let things = two_expired(class, &config, directory.path());
@@ -296,10 +310,8 @@ fn a_refused_sweep_of_a_short_disk_takes_only_what_the_disk_needs() {
         run_automatic(&config, &retention).unwrap();
 
         assert_eq!(refused(&config), [true], "{class}");
-        assert_eq!(
-            things.map(|thing| has_outputs(&thing)),
-            [false, true],
-            "{class}"
-        );
-    }
+        (class, things.map(|thing| has_outputs(&thing)))
+    });
+
+    assert_eq!(stays, classes.map(|class| (class, [false, true])));
 }
