@@ -1048,9 +1048,9 @@ Ordinary directories are cleaned by the same sweeps as everything else:
   the rules below select, and a running program still protects it. A disk that
   holds only an ordinary target directory does not start a low-disk sweep. See
   [When the disk runs low](#when-the-disk-runs-low).
-- `mbx gc`, whenever you run it, whatever `gc.auto` says. Without `--max-size`,
-  it cleans nothing when it
-  [does not find your config file](#missing-config-file).
+- `mbx gc`, whenever you run it, whatever `gc.auto` says, unless it refuses to
+  use the default limits in your cache. See
+  [When mbx does not find your config file](#missing-config-file).
 
 A sweep skips a directory that something is using, and takes up what it skipped
 at the next one:
