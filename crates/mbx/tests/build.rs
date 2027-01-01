@@ -7327,6 +7327,104 @@ fn a_missing_build_script_watch_reruns_instead_of_replaying_outputs() {
     }
 }
 
+/// Cargo runs a script again when the script of a dependency with `links` ran,
+/// so what a script reads through a `DEP_*` path needs no declaration.
+#[test]
+fn changed_file_behind_a_dependency_path_executes_build_script_again() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    // As Cargo names it, where the temporary directory is behind a link.
+    let root = root.path().canonicalize().unwrap();
+    let project = root.join("app");
+    let value = root.join("dep/include/value.txt");
+    for directory in ["dep/src", "dep/include", "app/src"] {
+        std::fs::create_dir_all(root.join(directory)).unwrap();
+    }
+    for (path, contents) in [
+        (
+            "dep/Cargo.toml",
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"native\"\n",
+        ),
+        ("dep/src/lib.rs", ""),
+        (
+            "dep/build.rs",
+            r#"fn main() {
+    let package = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    println!("cargo:rerun-if-changed=include/value.txt");
+    println!("cargo:include={package}/include");
+}
+"#,
+        ),
+        (
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        ),
+        (
+            "app/build.rs",
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let include = std::env::var("DEP_NATIVE_INCLUDE").unwrap();
+    let value = std::fs::read_to_string(format!("{include}/value.txt")).unwrap();
+    println!("cargo:rustc-env=VALUE={}", value.trim());
+    let runs = std::path::Path::new(&include).join("../../runs");
+    let earlier = std::fs::read_to_string(&runs).unwrap_or_default();
+    std::fs::write(runs, earlier + "x").unwrap();
+}
+"#,
+        ),
+        (
+            "app/src/main.rs",
+            "fn main() { println!(\"{}\", env!(\"VALUE\")); }\n",
+        ),
+    ] {
+        std::fs::write(root.join(path), contents).unwrap();
+    }
+    let build = |name: &str| {
+        build_with(
+            &project,
+            store.path(),
+            &reports.path().join(name),
+            &[("MBX_TARGET_VIEWS", "false")],
+        );
+        let program = project
+            .join("target/debug/app")
+            .with_extension(std::env::consts::EXE_EXTENSION);
+        let output = Command::new(program).output().unwrap();
+        let printed = String::from_utf8(output.stdout).unwrap();
+        let runs = std::fs::read_to_string(root.join("runs")).unwrap().len();
+        (printed.trim().to_string(), runs)
+    };
+    let write = |contents: &str| {
+        std::fs::write(&value, contents).unwrap();
+        // Cargo compares times, and some file systems keep whole seconds.
+        filetime_compat::set_file_mtime(
+            &value,
+            filetime::FileTime::from_unix_time(
+                filetime::FileTime::now().unix_seconds() - 60
+                    + contents.trim().parse::<i64>().unwrap(),
+                0,
+            ),
+        )
+        .unwrap();
+    };
+    write("1");
+    assert_eq!(build("cold"), ("1".into(), 1));
+    std::fs::remove_dir_all(project.join("target")).unwrap();
+    assert_eq!(build("unchanged"), ("1".into(), 1), "restored");
+    write("2");
+    std::fs::remove_dir_all(project.join("target")).unwrap();
+    assert_eq!(build("changed"), ("2".into(), 2));
+    write("1");
+    std::fs::remove_dir_all(project.join("target")).unwrap();
+    assert_eq!(build("changed-back"), ("1".into(), 2), "restored");
+    // An ordinary rebuild, where Cargo has to see a file newer than its last.
+    write("3");
+    let newer = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+    filetime_compat::set_file_mtime(&value, filetime::FileTime::from_system_time(newer)).unwrap();
+    assert_eq!(build("kept-target"), ("3".into(), 3));
+}
+
 #[test]
 fn changed_declared_environment_executes_build_script_again() {
     let store = tempfile::tempdir().unwrap();
@@ -13079,6 +13177,218 @@ fn damaged_shared_out_dir_falls_back_in_a_second_checkout() {
     }
 }
 
+/// A package whose `paths` test holds two paths that a proc macro read from
+/// Cargo's environment, which rustc does not report, and whose `plain` test
+/// holds neither.
+fn write_project_with_macro_read_paths(path: &Path) {
+    for directory in ["src", "tests", "macros/src"] {
+        std::fs::create_dir_all(path.join(directory)).unwrap();
+    }
+    for (file, contents) in [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmacros = { path = \"macros\" }\n",
+        ),
+        ("src/main.rs", "fn main() {}\n"),
+        (
+            "macros/Cargo.toml",
+            "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+        ),
+        (
+            "macros/src/lib.rs",
+            r#"use proc_macro::{Literal, TokenStream, TokenTree};
+
+#[proc_macro]
+pub fn variable(name: TokenStream) -> TokenStream {
+    let value = std::env::var(name.to_string()).unwrap();
+    TokenTree::Literal(Literal::string(&value)).into()
+}
+"#,
+        ),
+        (
+            "tests/paths.rs",
+            r#"#[test]
+fn paths_are_in_this_checkout() {
+    // Cargo sets this again when it runs a test.
+    let checkout = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    for path in [
+        macros::variable!(CARGO_TARGET_TMPDIR),
+        macros::variable!(CARGO_BIN_EXE_tool),
+    ] {
+        assert!(path.starts_with(&checkout), "{path} is not in {checkout}");
+    }
+}
+"#,
+        ),
+        ("tests/plain.rs", "#[test]\nfn passes() {}\n"),
+    ] {
+        std::fs::write(path.join(file), contents).unwrap();
+    }
+    generate_lockfile(path);
+}
+
+#[test]
+fn a_test_holding_paths_a_proc_macro_read_is_not_restored_in_another_checkout() {
+    // The optimizer can hide a path from the search, so an optimized test is
+    // compiled in each checkout whether or not it holds one.
+    for (profile, hits, misses) in [(None, 3, 1), (Some("--release"), 2, 2)] {
+        let store = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        let checkouts = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let arguments: Vec<&str> = ["test", "--offline", "--test", "paths", "--test", "plain"]
+            .into_iter()
+            .chain(profile)
+            .collect();
+        for checkout in &checkouts {
+            write_project_with_macro_read_paths(checkout.path());
+        }
+        cargo_with(
+            checkouts[0].path(),
+            store.path(),
+            &reports.path().join("first.json"),
+            &arguments,
+            &[],
+        );
+        let (stats, _) = cargo_with(
+            checkouts[1].path(),
+            store.path(),
+            &reports.path().join("second.json"),
+            &arguments,
+            &[],
+        );
+        assert_eq!(
+            (count(&stats, "hits"), count(&stats, "misses")),
+            (hits, misses),
+            "{profile:?}: {stats}"
+        );
+
+        // The first checkout's own results still answer for it.
+        wipe_target(checkouts[0].path());
+        let (stats, _) = cargo_with(
+            checkouts[0].path(),
+            store.path(),
+            &reports.path().join("again.json"),
+            &arguments,
+            &[],
+        );
+        assert_eq!(count(&stats, "hits"), 4, "{profile:?}: {stats}");
+    }
+}
+
+/// A workspace whose `direct`, `generic`, `constant` and `app` members put their
+/// package directory into generated code, while `plain` does not.
+fn write_workspace_with_macro_read_directories(path: &Path) {
+    let member = |name: &str, dependencies: &str, source: (&str, &str)| {
+        let root = path.join(name);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n{dependencies}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join(source.0), source.1).unwrap();
+    };
+    std::fs::write(
+        path.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"macros\", \"direct\", \"generic\", \"constant\", \"plain\", \"app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        "macros",
+        "[lib]\nproc-macro = true\n",
+        (
+            "src/lib.rs",
+            "#[proc_macro]\npub fn directory(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    format!(\"{:?}\", std::env::var(\"CARGO_MANIFEST_DIR\").unwrap() + \"/assets\").parse().unwrap()\n}\n\n#[proc_macro]\npub fn package(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    format!(\"{:?}\", std::env::var(\"CARGO_MANIFEST_DIR\").unwrap()).parse().unwrap()\n}\n",
+        ),
+    );
+    let macros = "[dependencies]\nmacros = { path = \"../macros\" }\n";
+    member(
+        "direct",
+        macros,
+        (
+            "src/lib.rs",
+            "pub fn directory() -> String {\n    macros::directory!().to_string()\n}\n",
+        ),
+    );
+    member(
+        "generic",
+        macros,
+        (
+            "src/lib.rs",
+            "pub fn directory<T: From<&'static str>>() -> T {\n    macros::directory!().into()\n}\n",
+        ),
+    );
+    // Only the metadata of this one holds the directory.
+    member(
+        "constant",
+        macros,
+        (
+            "src/lib.rs",
+            "pub const DIRECTORY: &str = macros::package!();\n",
+        ),
+    );
+    member(
+        "plain",
+        "",
+        (
+            "src/lib.rs",
+            "pub fn first(values: &[u8]) -> u8 {\n    values[0]\n}\n",
+        ),
+    );
+    member(
+        "app",
+        &format!(
+            "{macros}direct = {{ path = \"../direct\" }}\ngeneric = {{ path = \"../generic\" }}\nconstant = {{ path = \"../constant\" }}\nplain = {{ path = \"../plain\" }}\n"
+        ),
+        (
+            "src/main.rs",
+            "fn main() {\n    plain::first(&[1]);\n    println!(\"{}\", direct::directory());\n    println!(\"{}\", generic::directory::<String>());\n    println!(\"{}/assets\", constant::DIRECTORY);\n    println!(\"{}\", macros::directory!());\n}\n",
+        ),
+    );
+    generate_lockfile(path);
+}
+
+#[test]
+fn a_crate_holding_its_directory_from_a_proc_macro_is_not_restored_in_another_checkout() {
+    // Cargo marks only `app` as selected, and without the scheduler nothing else
+    // says which packages are in the workspace.
+    for scheduler in ["1", "0"] {
+        let store = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        let checkouts = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        for (index, checkout) in checkouts.iter().enumerate() {
+            write_workspace_with_macro_read_directories(checkout.path());
+            let (stats, _) = cargo_with(
+                checkout.path(),
+                store.path(),
+                &reports.path().join(format!("{index}.json")),
+                &["build", "--offline", "-p", "app"],
+                &[("MBX_SCHEDULER", scheduler)],
+            );
+            // `macros` and `plain` hold no path of this checkout.
+            assert_eq!(count(&stats, "hits"), 2 * index as u64, "{stats}");
+            let output = std::process::Command::new(checkout.path().join("target/debug/app"))
+                .output()
+                .unwrap();
+            let printed = String::from_utf8(output.stdout).unwrap();
+            // Cargo may spell the way to the checkout differently.
+            let printed: Vec<PathBuf> = printed
+                .lines()
+                .map(|line| {
+                    Path::new(line.strip_suffix("/assets").unwrap())
+                        .canonicalize()
+                        .unwrap()
+                })
+                .collect();
+            let expected = ["direct", "generic", "constant", "app"]
+                .map(|member| checkout.path().join(member).canonicalize().unwrap());
+            assert_eq!(printed, expected);
+        }
+    }
+}
+
 /// A proc macro linked twice from the same inputs need not have the same bytes,
 /// and a checkout holding the other copy must still hit for what expands it.
 #[test]
@@ -14077,4 +14387,78 @@ fn export_leaves_out_crates_whose_macros_read_files(
         "en=two ko=two"
     );
     stats
+}
+
+/// Accounts that share a cache through a group each open its locks for writing.
+#[cfg(unix)]
+#[test]
+fn lock_files_in_the_cache_follow_the_umask() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::process::CommandExt as _;
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir(project.path().join("src")).unwrap();
+    std::fs::write(
+        project.path().join("Cargo.toml"),
+        "[package]\nname = \"locks\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(project.path().join("src/lib.rs"), "").unwrap();
+    // A session removes its shim lease when it ends, so the mode has to be
+    // read while one runs.
+    std::fs::write(
+        project.path().join("build.rs"),
+        r#"use std::os::unix::fs::PermissionsExt;
+fn main() {
+    let mut modes = String::new();
+    for shims in std::fs::read_dir(std::env::var("TEST_RUST_SHIMS").unwrap()).unwrap() {
+        let Ok(leases) = std::fs::read_dir(shims.unwrap().path().join(".mbx-leases")) else {
+            continue;
+        };
+        for lease in leases {
+            let mode = lease.unwrap().metadata().unwrap().permissions().mode() & 0o777;
+            modes.push_str(&format!("{mode:o}\n"));
+        }
+    }
+    std::fs::write(std::env::var("TEST_LEASE_MODES").unwrap(), modes).unwrap();
+}
+"#,
+    )
+    .unwrap();
+    let lease_modes = reports.path().join("lease-modes");
+    let shims = store.path().join("shims/rust");
+    let mut command = isolated_cargo_command(
+        mbx_command(),
+        project.path(),
+        store.path(),
+        &reports.path().join("report.json"),
+        &["build", "--offline"],
+        &[
+            ("TEST_RUST_SHIMS", shims.to_str().unwrap()),
+            ("TEST_LEASE_MODES", lease_modes.to_str().unwrap()),
+        ],
+    );
+    // SAFETY: `umask` is async-signal-safe and cannot fail.
+    unsafe {
+        command.pre_exec(|| {
+            libc::umask(0o002);
+            Ok(())
+        });
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(std::fs::read_to_string(lease_modes).unwrap(), "664\n");
+    // rustc makes the locks of its own incremental sessions.
+    let locks = find_files(store.path(), |path| {
+        let name = path.file_name().unwrap().to_string_lossy();
+        (name.ends_with(".lock") || name == ".registrar") && !name.starts_with("s-")
+    });
+    let names = |wanted: &str| locks.iter().any(|path| path.ends_with(wanted));
+    assert!(names("shims/rust/.registrar"), "{locks:?}");
+    assert!(names("scheduler/pool.lock"), "{locks:?}");
+    for lock in locks {
+        let mode = std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o664, "{}", lock.display());
+    }
 }

@@ -86,6 +86,15 @@ name such as `CHECKO~1`. When a file in `OUT_DIR` names the checkout, the result
 is reused only at that path. mbx does not recognize a path that shortens only
 some of the checkout's directory names.
 
+A dependency with a `links` key can hand a script paths in `DEP_*` variables,
+such as the directory of its headers. Cargo runs the script again when the
+dependency's own script ran, so mbx keys the result on the contents of those
+paths, declared or not. This covers a variable holding one absolute path, or a
+list separated as in `PATH`, that leads into a package, a Git checkout or a build
+directory. A path anywhere else, such as `/usr/include`, and one into the sources
+in `CARGO_HOME` count by name alone. A script given a directory that contains its
+own package or `OUT_DIR` runs on every build that Cargo asks for it.
+
 A script that emits neither kind of rerun directive uses Cargo's package-wide
 default. mbx hashes the package tree into the action key, excluding the target
 directory and version-control metadata. This content key is stricter than
@@ -291,6 +300,30 @@ fn main() {
 An [exported cache](/github-action#closure-bundles-for-action-transports) leaves
 out Cargo's scheduler state for these crates. The next build restores or
 compiles them under the rules above.
+
+## Proc macros that read a path from the environment
+
+rustc does not report a variable that a proc macro reads with `std::env::var`,
+so the key does not cover it. The paths that Cargo sets for this checkout are the
+exception: `CARGO_MANIFEST_DIR` in a workspace or path crate, and
+`CARGO_TARGET_TMPDIR` and `CARGO_BIN_EXE_<name>` in an integration test or
+benchmark. mbx searches what rustc wrote for them:
+
+- A crate that contains one of them is keyed by it, so another checkout compiles
+  its own. A crate that contains none is still shared. The paths of source files
+  that rustc itself writes, such as those in debug information, do not count.
+- An optimized test or benchmark is always keyed by its test directory and
+  program paths, because the optimizer can hide a path from the search. It is
+  shared only between checkouts whose target directories have the same path.
+
+Two cases are not noticed, and a restored crate can then hold another checkout's
+path:
+
+- The macro changes the path first, such as by taking its parent directory.
+- An optimized crate holds `CARGO_MANIFEST_DIR` in a form the search misses.
+
+Read the variable with `env!` in the crate itself where you can: rustc reports
+that.
 
 ## Cached results can contain environment values
 
