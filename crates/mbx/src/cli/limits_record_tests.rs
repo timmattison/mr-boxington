@@ -39,6 +39,13 @@ fn unconfigured() -> RetentionSettings {
     }
 }
 
+/// What each class holds.
+fn held(config: &Config) -> Vec<(&'static str, u64)> {
+    let mut held = other_classes(config).to_vec();
+    held.push(("action_store", bytes_on_disk(&config.store_dir())));
+    held
+}
+
 #[test]
 fn a_sweep_that_missed_the_config_file_collects_no_class_of_a_sized_store() {
     for sized in [true, false] {
@@ -51,16 +58,11 @@ fn a_sweep_that_missed_the_config_file_collects_no_class_of_a_sized_store() {
         if sized {
             limits_record::settle(&config, &configured());
         }
-        let held = || {
-            let mut held = other_classes(&config).to_vec();
-            held.push(("action_store", bytes_on_disk(&store)));
-            held
-        };
-        let before = held();
+        let before = held(&config);
 
         run_automatic(&config, &unconfigured()).unwrap();
 
-        let after = held();
+        let after = held(&config);
         let line = &history(&store)[0];
         if sized {
             assert_eq!(after, before);
@@ -81,6 +83,34 @@ fn a_sweep_that_missed_the_config_file_collects_no_class_of_a_sized_store() {
             assert_eq!(line.get("refused"), None);
         }
     }
+}
+
+/// The command stops before the first collector, also on a short disk, and a
+/// stated size makes it go through all of them.
+#[test]
+fn an_explicit_collection_that_missed_the_config_file_reaches_no_collector() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = sized_store(directory.path());
+    store_objects(&config.store_dir(), &[90, 60]);
+    fill_other_classes(&config, directory.path());
+    let before = held(&config);
+    let short = RetentionSettings {
+        min_free: always_short().min_free,
+        ..unconfigured()
+    };
+
+    for dry_run in [false, true] {
+        let error = gc::run(&config, None, dry_run, false, None, &short).unwrap_err();
+        assert!(error.to_string().contains("`mbx gc --max-size "), "{error}");
+        assert_eq!(held(&config), before, "dry_run={dry_run}");
+    }
+
+    gc::run(&config, Some(0), false, false, None, &unconfigured()).unwrap();
+
+    for ((class, before), (_, after)) in before.into_iter().zip(held(&config)) {
+        assert!(after < before, "{class} still holds {after}");
+    }
+    assert_eq!(refusal_text(&config, None), None, "the record is gone");
 }
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
