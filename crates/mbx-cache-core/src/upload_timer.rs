@@ -35,20 +35,27 @@ const IDLE_TIMEOUTS_AFTER_BODY: u32 = 4;
 /// The progress of one upload attempt.
 pub(crate) struct UploadTimer {
     idle: Duration,
-    progressed_at: Arc<Mutex<Instant>>,
+    /// When the upload last moved, shared with the newest body only. After a
+    /// 401, the connection can still hold an earlier one.
+    progressed_at: Mutex<Arc<Mutex<Instant>>>,
 }
 
 impl UploadTimer {
     pub(crate) fn new(idle: Duration) -> Self {
         Self {
             idle,
-            progressed_at: Arc::new(Mutex::new(Instant::now())),
+            progressed_at: Mutex::new(Arc::new(Mutex::new(Instant::now()))),
         }
     }
 
     /// Record that the upload moved.
     fn progressed(&self) {
-        *self.progressed_at.lock().unwrap() = Instant::now();
+        *self.progressed_at.lock().unwrap().lock().unwrap() = Instant::now();
+    }
+
+    /// When the upload last moved.
+    fn progressed_at(&self) -> Instant {
+        *self.progressed_at.lock().unwrap().lock().unwrap()
     }
 
     /// A request body that records each piece the connection takes from it.
@@ -56,7 +63,8 @@ impl UploadTimer {
     where
         S: Stream<Item = std::io::Result<Bytes>> + Send + 'static,
     {
-        let progressed_at = Arc::clone(&self.progressed_at);
+        let progressed_at = Arc::new(Mutex::new(Instant::now()));
+        *self.progressed_at.lock().unwrap() = Arc::clone(&progressed_at);
         reqwest::Body::wrap_stream(stream.inspect(move |_| {
             *progressed_at.lock().unwrap() = Instant::now();
         }))
@@ -72,9 +80,9 @@ impl UploadTimer {
 
     /// How long the upload may go without progress now.
     fn limit(&self) -> Duration {
-        // A body holds `progressed_at` until the connection has taken its last
-        // piece and drops it.
-        if Arc::strong_count(&self.progressed_at) > 1 {
+        // The body holds `progressed_at` until the connection has taken its
+        // last piece and drops it.
+        if Arc::strong_count(&self.progressed_at.lock().unwrap()) > 1 {
             self.idle
         } else {
             self.idle.saturating_mul(IDLE_TIMEOUTS_AFTER_BODY)
@@ -97,12 +105,12 @@ impl UploadTimer {
         self.progressed();
         let mut attempt = std::pin::pin!(attempt);
         loop {
-            let deadline = *self.progressed_at.lock().unwrap() + self.limit();
+            let deadline = self.progressed_at() + self.limit();
             if let Ok(result) = tokio::time::timeout_at(deadline, attempt.as_mut()).await {
                 return result;
             }
             let limit = self.limit();
-            if self.progressed_at.lock().unwrap().elapsed() >= limit {
+            if self.progressed_at().elapsed() >= limit {
                 return Err(jdx_err::Report::new(TransientRequest::Other(
                     "the upload stopped making progress",
                 ))
