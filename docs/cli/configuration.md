@@ -460,7 +460,7 @@ A response must begin within this time of its request starting. After that, the 
 
 Wall-clock time a build may lose to failed uploads to the remote cache.
 
-Each failed attempt (a timeout, a refused connection, a 5xx) counts against it, including the attempts of uploads already in flight. Once it is spent, the build stops uploading and finishes without the remote, so a remote that is down costs about one timeout instead of one per uploaded object. `0` keeps uploading however long it takes. Applies to cache servers, `s3://` remotes, and `oci://` remotes alike.
+Each failed attempt (a timeout, a refused connection, a 5xx) counts against it, including the attempts of uploads already in flight. Once it is spent, the build stops uploading and finishes without the remote, so a remote that is down costs about one timeout instead of one per uploaded object. A remote that takes uploads and never answers costs about four times `http.timeout`, because an attempt counts only once it has failed. `0` keeps uploading however long it takes. Applies to cache servers, `s3://` remotes, and `oci://` remotes alike.
 
 ### `incremental`
 

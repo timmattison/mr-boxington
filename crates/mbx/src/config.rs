@@ -1164,8 +1164,10 @@ struct RawHttp {
     /// against it, including the attempts of uploads already in flight. Once it
     /// is spent, the build stops uploading and finishes without the remote, so
     /// a remote that is down costs about one timeout instead of one per
-    /// uploaded object. `0` keeps uploading however long it takes. Applies to
-    /// cache servers, `s3://` remotes, and `oci://` remotes alike.
+    /// uploaded object. A remote that takes uploads and never answers costs
+    /// about four times `http.timeout`, because an attempt counts only once it
+    /// has failed. `0` keeps uploading however long it takes. Applies to cache
+    /// servers, `s3://` remotes, and `oci://` remotes alike.
     #[usage(env = "MBX_HTTP_WRITE_STALL_BUDGET", default = "30s", ty = "duration")]
     write_stall_budget: String,
     /// How many times to retry a remote cache request after a transient failure.
