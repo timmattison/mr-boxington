@@ -1133,11 +1133,12 @@ struct RawHttp {
     /// download keeps going while data flows and fails only after this long
     /// with none. Blob uploads work the same way in the other direction: they
     /// may take any length of time while the connection keeps taking data, and
-    /// fail after this long without it taking more or the server answering.
-    /// The last few MiB of an upload can wait in the system's network buffers,
-    /// and mbx cannot see those drain. If that takes longer than this on a slow
-    /// link, a healthy upload fails with `upload made no progress`. Raise this
-    /// setting for such a link.
+    /// fail after this long without it taking more. The last few MiB of an
+    /// upload can wait in the system's network buffers, and mbx cannot see
+    /// those drain. Once the connection has taken all of an upload, the server
+    /// therefore has four times this long to answer. If a slow link needs
+    /// longer than that, a healthy upload fails with
+    /// `upload made no progress`. Raise this setting for such a link.
     /// `http.download_timeout` caps a whole blob download, retries included.
     /// A connection to a remote cache gets a tenth less than this to open, and
     /// at most one second less, so that one which never opens is reported as a
@@ -1163,8 +1164,10 @@ struct RawHttp {
     /// against it, including the attempts of uploads already in flight. Once it
     /// is spent, the build stops uploading and finishes without the remote, so
     /// a remote that is down costs about one timeout instead of one per
-    /// uploaded object. `0` keeps uploading however long it takes. Applies to
-    /// cache servers, `s3://` remotes, and `oci://` remotes alike.
+    /// uploaded object. A remote that takes uploads and never answers costs
+    /// about four times `http.timeout`, because an attempt counts only once it
+    /// has failed. `0` keeps uploading however long it takes. Applies to cache
+    /// servers, `s3://` remotes, and `oci://` remotes alike.
     #[usage(env = "MBX_HTTP_WRITE_STALL_BUDGET", default = "30s", ty = "duration")]
     write_stall_budget: String,
     /// How many times to retry a remote cache request after a transient failure.

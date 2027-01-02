@@ -5,7 +5,8 @@
 //! Blobs go up to hundreds of megabytes, and on a slow link a healthy upload
 //! takes longer than any timeout short enough to notice a dead server. Blob
 //! uploads therefore go through a client without that timeout, and are bounded
-//! here by the time since the connection last took a piece of the body.
+//! here by the time since the connection last took a piece of the body. The
+//! last piece gets more time, because the client cannot see it arrive.
 
 use crate::TransientRequest;
 use bytes::Bytes;
@@ -20,23 +21,41 @@ use tokio::time::Instant;
 /// shows progress too.
 const CHUNK_BYTES: usize = 64 * 1024;
 
+/// How many idle timeouts an upload may wait for the response head after the
+/// last piece of its body.
+///
+/// The socket buffers then still hold up to about 6 MiB, and nothing shows
+/// them drain. At the default idle timeout of 30 seconds, this is 2 minutes,
+/// so 6 MiB need a link of about 0.42 Mbit/s.
+///
+/// The wait does not depend on how fast the upload went: a body that fits in
+/// the buffers only shows how fast those fill, and a link can slow down.
+const IDLE_TIMEOUTS_AFTER_BODY: u32 = 4;
+
 /// The progress of one upload attempt.
 pub(crate) struct UploadTimer {
     idle: Duration,
-    progressed_at: Arc<Mutex<Instant>>,
+    /// When the upload last moved, shared with the newest body only. After a
+    /// 401, the connection can still hold an earlier one.
+    progressed_at: Mutex<Arc<Mutex<Instant>>>,
 }
 
 impl UploadTimer {
     pub(crate) fn new(idle: Duration) -> Self {
         Self {
             idle,
-            progressed_at: Arc::new(Mutex::new(Instant::now())),
+            progressed_at: Mutex::new(Arc::new(Mutex::new(Instant::now()))),
         }
     }
 
     /// Record that the upload moved.
     fn progressed(&self) {
-        *self.progressed_at.lock().unwrap() = Instant::now();
+        *self.progressed_at.lock().unwrap().lock().unwrap() = Instant::now();
+    }
+
+    /// When the upload last moved.
+    fn progressed_at(&self) -> Instant {
+        *self.progressed_at.lock().unwrap().lock().unwrap()
     }
 
     /// A request body that records each piece the connection takes from it.
@@ -44,7 +63,8 @@ impl UploadTimer {
     where
         S: Stream<Item = std::io::Result<Bytes>> + Send + 'static,
     {
-        let progressed_at = Arc::clone(&self.progressed_at);
+        let progressed_at = Arc::new(Mutex::new(Instant::now()));
+        *self.progressed_at.lock().unwrap() = Arc::clone(&progressed_at);
         reqwest::Body::wrap_stream(stream.inspect(move |_| {
             *progressed_at.lock().unwrap() = Instant::now();
         }))
@@ -58,30 +78,43 @@ impl UploadTimer {
         })))
     }
 
-    /// Run `send`, failing it once nothing has progressed for the idle
-    /// timeout. That covers connecting, each piece of the request body, and the
-    /// wait for the response head once the body has been handed over.
+    /// How long the upload may go without progress now.
+    fn limit(&self) -> Duration {
+        // The body holds `progressed_at` until the connection has taken its
+        // last piece and drops it.
+        if Arc::strong_count(&self.progressed_at.lock().unwrap()) > 1 {
+            self.idle
+        } else {
+            self.idle.saturating_mul(IDLE_TIMEOUTS_AFTER_BODY)
+        }
+    }
+
+    /// Run `attempt`, failing it once nothing has progressed for the idle
+    /// timeout. That covers connecting and each piece of the request body.
+    ///
+    /// A piece counts when the connection takes it, not when the server reads
+    /// it, so nothing counts while the socket buffers drain after the last
+    /// piece. The wait for the response head therefore gets
+    /// [`IDLE_TIMEOUTS_AFTER_BODY`] idle timeouts, counted from the last piece.
+    /// A healthy upload still fails if its link needs longer than that to drain
+    /// them, and a server that stops after the last piece is found that late.
     ///
     /// It does not cover the response body. The upload client has no read
     /// timeout, so whoever reads one has to bound each piece of it.
-    ///
-    /// Known limit: a piece counts when the connection takes it, not when the
-    /// server reads it. The socket buffers still hold some MiB after the last
-    /// piece, and nothing counts as progress while those drain. A link that
-    /// takes longer than the idle timeout for them fails a healthy upload.
     pub(crate) async fn bound<T>(&self, attempt: impl Future<Output = Result<T>>) -> Result<T> {
         self.progressed();
         let mut attempt = std::pin::pin!(attempt);
         loop {
-            let deadline = *self.progressed_at.lock().unwrap() + self.idle;
+            let deadline = self.progressed_at() + self.limit();
             if let Ok(result) = tokio::time::timeout_at(deadline, attempt.as_mut()).await {
                 return result;
             }
-            if self.progressed_at.lock().unwrap().elapsed() >= self.idle {
+            let limit = self.limit();
+            if self.progressed_at().elapsed() >= limit {
                 return Err(jdx_err::Report::new(TransientRequest::Other(
                     "the upload stopped making progress",
                 ))
-                .wrap_err(format!("upload made no progress for {:?}", self.idle)));
+                .wrap_err(format!("upload made no progress for {limit:?}")));
             }
         }
     }
@@ -100,6 +133,57 @@ pub(crate) async fn diagnostic_chunk(
 }
 
 #[cfg(test)]
+mod tests {
+    use super::test_server::{ANSWER_LIMIT, IDLE};
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_attempt_that_still_has_its_body_fails_after_one_idle_timeout() {
+        let timer = UploadTimer::new(IDLE);
+        let body = timer.bytes(Bytes::from_static(b"never taken"));
+        let started_at = Instant::now();
+
+        let error = timer
+            .bound(async move {
+                let _body = body;
+                std::future::pending::<Result<()>>().await
+            })
+            .await
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("no progress for 60s"),
+            "{error:?}"
+        );
+        assert_eq!(started_at.elapsed(), IDLE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_sent_again_gets_the_full_limit_after_its_last_piece() {
+        let timer = UploadTimer::new(IDLE);
+        // The server refused the first request before it had read the body, and
+        // that connection still holds the rest.
+        let _refused = timer.bytes(Bytes::from_static(b"never taken"));
+        let body = timer.bytes(Bytes::from_static(b"taken"));
+        let started_at = Instant::now();
+
+        let error = timer
+            .bound(async move {
+                drop(body);
+                std::future::pending::<Result<()>>().await
+            })
+            .await
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("no progress for 240s"),
+            "{error:?}"
+        );
+        assert_eq!(started_at.elapsed(), ANSWER_LIMIT);
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod test_server {
     use std::future::Future;
     use std::io::{BufRead, Read, Write};
@@ -114,14 +198,29 @@ pub(crate) mod test_server {
     /// The idle timeout of the tests that move the clock.
     pub(crate) const IDLE: Duration = Duration::from_secs(60);
 
-    /// How much a paced upload sends. At [`PER_MIB`] it takes 96 seconds of the
-    /// test's clock, which is longer than [`IDLE`].
-    pub(crate) const PACED_BYTES: usize = 16 * MIB;
+    /// How much a paced upload sends. At [`PER_MIB`] it takes 256 seconds of
+    /// the test's clock.
+    pub(crate) const PACED_BYTES: usize = 32 * MIB;
 
     /// How far the clock moves for each MiB of a paced upload. The timer cannot
     /// see the server read what the socket buffers hold, so those must hold
-    /// less than the 10 MiB that [`IDLE`] is worth. They held 5.4 MiB at most.
-    const PER_MIB: Duration = Duration::from_secs(6);
+    /// less than the 7.5 MiB that [`IDLE`] is worth. They held 5.4 MiB at most.
+    const PER_MIB: Duration = Duration::from_secs(8);
+
+    // A paced upload outlasts both limits. The client may hand over the whole
+    // body before it looks at its timer, and would then miss that a piece did
+    // not count as progress.
+    const _: () = assert!(
+        PER_MIB.as_secs() * (PACED_BYTES / MIB) as u64 > ANSWER_LIMIT.as_secs(),
+        "raise PACED_BYTES: a paced upload must take longer than ANSWER_LIMIT"
+    );
+
+    /// How long an upload may wait for the server after its last piece.
+    pub(crate) const ANSWER_LIMIT: Duration = Duration::from_secs(4 * 60);
+
+    /// How far from [`ANSWER_LIMIT`] the server answers or gives up. Timers are
+    /// only exact to the millisecond.
+    const ANSWER_MARGIN: Duration = Duration::from_secs(1);
 
     /// How far the clock moves before each of the four pieces of a receipt.
     /// Together they take longer than [`IDLE`], and two of them do not.
@@ -197,6 +296,17 @@ pub(crate) mod test_server {
             self.runtime.block_on(tokio::time::advance(by));
         }
 
+        /// Let the client act on each timeout that the clock has passed.
+        ///
+        /// Without this, a response could reach it first and hide the timeout.
+        fn let_timeouts_pass(&self) {
+            // An idle runtime looks at its timers only once it is woken. A task
+            // that yields runs again after that, and after the tasks whose
+            // timeouts have passed. It is canceled if the test has ended.
+            let looked = self.runtime.spawn(tokio::task::yield_now());
+            let _ = self.runtime.block_on(looked);
+        }
+
         /// Do what the client waits for, then wait until it has run.
         fn until_client_runs(&self, action: impl FnOnce()) {
             let (runs, changed) = &*self.client_runs;
@@ -214,6 +324,14 @@ pub(crate) mod test_server {
     pub(crate) enum OnUpload {
         /// Take it, moving the clock on by [`PER_MIB`], then store it.
         Pace(TestClock),
+        /// Take it, then store it just within [`ANSWER_LIMIT`]. The client
+        /// cannot tell this from the last of its data taking that long to
+        /// arrive: it has given its last piece, and sees nothing until the
+        /// response.
+        DrainSlowly(TestClock),
+        /// Take it, then never answer, moving the clock on past
+        /// [`ANSWER_LIMIT`].
+        NeverAnswer(TestClock),
         /// Stop reading after the headers.
         Stall,
         /// Refuse it with a body that never arrives.
@@ -282,11 +400,26 @@ pub(crate) mod test_server {
                     take_body(&mut reader, length, |taken| {
                         clock.advance(PER_MIB.mul_f64(taken as f64 / MIB as f64));
                     });
+                    clock.let_timeouts_pass();
                     if request.starts_with("POST") {
                         ("200 OK", r#"{"created":1,"existing":0}"#.to_string())
                     } else {
                         ("201 Created", String::new())
                     }
+                }
+                OnUpload::DrainSlowly(clock) => {
+                    take_body(&mut reader, length, |_| {});
+                    clock.advance(ANSWER_LIMIT - ANSWER_MARGIN);
+                    clock.let_timeouts_pass();
+                    ("201 Created", String::new())
+                }
+                OnUpload::NeverAnswer(clock) => {
+                    take_body(&mut reader, length, |_| {});
+                    clock.advance(ANSWER_LIMIT - ANSWER_MARGIN);
+                    clock.let_timeouts_pass();
+                    clock.advance(2 * ANSWER_MARGIN);
+                    clock.let_timeouts_pass();
+                    return;
                 }
                 OnUpload::DribbleReceipt(clock) => {
                     take_body(&mut reader, length, |_| {});

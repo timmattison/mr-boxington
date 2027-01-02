@@ -2165,7 +2165,9 @@ async fn a_skipped_request_does_not_wait_for_its_credential() {
     assert!(is_remote_unreachable(&error), "{error:#}");
 }
 
-use crate::upload_timer::test_server::{IDLE, OnUpload, PACED_BYTES, TestClock, upload_server};
+use crate::upload_timer::test_server::{
+    ANSWER_LIMIT, IDLE, OnUpload, PACED_BYTES, TestClock, upload_server,
+};
 
 fn paced_upload_client(base_url: Url, read_timeout: Duration) -> HttpRemoteCache {
     HttpRemoteCache::new(RemoteCacheConfig {
@@ -2227,6 +2229,49 @@ async fn a_blob_pack_upload_may_take_longer_than_the_read_timeout() {
         .unwrap();
 
     assert!(clock.elapsed() > IDLE);
+}
+
+#[tokio::test]
+async fn an_upload_may_take_longer_than_the_read_timeout_to_drain() {
+    let clock = TestClock::stop();
+    let client = paced_upload_client(upload_server(OnUpload::DrainSlowly(clock.clone())), IDLE);
+    let payload = b"still on its way".to_vec();
+    let upload = BlobUpload {
+        digest: CacheDigest::blake3(&payload),
+        source: BlobSource::Bytes(payload),
+    };
+
+    // The server advertises zstd, so this body is chunked: it ends with a
+    // chunk of its own. The bucket test covers one that ends at its length.
+    clock
+        .run(async move { client.put_blob(&upload).await })
+        .await
+        .unwrap();
+
+    assert!(clock.elapsed() > IDLE);
+}
+
+#[tokio::test]
+async fn an_upload_the_server_never_answers_fails() {
+    let clock = TestClock::stop();
+    let client = paced_upload_client(upload_server(OnUpload::NeverAnswer(clock.clone())), IDLE);
+    let payload = b"taken and forgotten".to_vec();
+    let upload = BlobUpload {
+        digest: CacheDigest::blake3(&payload),
+        source: BlobSource::Bytes(payload),
+    };
+
+    let error = clock
+        .run(async move { client.put_blob(&upload).await })
+        .await
+        .unwrap_err();
+
+    assert!(is_transient(&error), "{error:?}");
+    assert!(
+        error.to_string().contains("no progress for 240s"),
+        "{error:?}"
+    );
+    assert!(clock.elapsed() > ANSWER_LIMIT);
 }
 
 #[tokio::test]

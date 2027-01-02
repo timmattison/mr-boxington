@@ -585,7 +585,9 @@ requests every version of mbx has made. Nothing needs configuring either way.
 Blobs travel zstd-compressed when the server supports it: the client accepts
 compressed downloads, and it compresses uploads when the server's capabilities
 list `zstd` among its compressors. Failed requests are retried according to
-`MBX_HTTP_RETRIES`, and a stalled attempt is cut short by `MBX_HTTP_TIMEOUT`.
+`MBX_HTTP_RETRIES`, and a stalled attempt is cut short by `MBX_HTTP_TIMEOUT`. An
+upload that the connection has taken in full gets four times as long, as
+described below.
 
 On an S3 remote, HTTP 429 and 503 responses can include a `Retry-After`
 header. mbx waits at least that long before retrying, within the configured
@@ -608,13 +610,16 @@ their retries are spent.
 
 `MBX_HTTP_TIMEOUT` does not limit how long a blob upload takes. An upload over
 a slow link keeps going while the connection takes data, and fails only after
-that long without it taking more or the server answering.
+that long without it taking more.
 
 The last few MiB of an upload can wait in the system's network buffers, and mbx
-cannot see those drain. If that takes longer than `MBX_HTTP_TIMEOUT`, a healthy
-upload fails with `upload made no progress for 30s`. At the default of 30
-seconds, 6 MiB in the buffers need a link of about 1.7 Mbit/s. Raise
-`MBX_HTTP_TIMEOUT` for a slower link.
+cannot see those drain. Once the connection has taken all of an upload, the
+server therefore has four times `MBX_HTTP_TIMEOUT` to answer, which is 2 minutes
+at the default of 30 seconds. 6 MiB in the buffers then need a link of about
+0.42 Mbit/s. On a slower link, a healthy upload can fail with
+`upload made no progress for 120s`. Raise `MBX_HTTP_TIMEOUT` for such a link. A
+server that takes a whole upload and never answers is also found only after
+those 2 minutes.
 
 The download deadline applies per object. `MBX_HTTP_READ_STALL_BUDGET` limits
 the cumulative time spent on failed blob downloads in a session, whatever made
@@ -630,10 +635,12 @@ default). Each failed transient attempt (a timeout, a refused connection, a 5xx
 response, or a `408` or `429`) counts against it, including the attempts of
 uploads already in flight. Once it is spent, mbx stops uploading and finishes
 the build without the remote, so a server that is down costs about one timeout
-instead of one per uploaded object. Other 4xx rejections do not count, and
-neither does an `s3://` remote's `409` for two writers racing on one key. Set it
-to `0` to keep uploading however long failures take. Like the read budget, it
-applies to cache servers, `s3://` remotes, and `oci://` remotes alike. With an `s3://` remote, a
+instead of one per uploaded object. A server that takes uploads and never
+answers costs about four times `MBX_HTTP_TIMEOUT`, because an attempt counts only
+once it has failed. Other 4xx rejections do not count, and neither does an
+`s3://` remote's `409` for two writers racing on one key. Set it to `0` to keep
+uploading however long failures take. Like the read budget, it applies to cache
+servers, `s3://` remotes, and `oci://` remotes alike. With an `s3://` remote, a
 `503 SlowDown` answer counts too, and so does any wait the store asks for in
 `Retry-After` before the next attempt, so a bucket that throttles every upload
 for long enough stops them for the rest of the build. Raise the budget or set
