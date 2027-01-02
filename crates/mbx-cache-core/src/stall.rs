@@ -275,7 +275,9 @@ impl StallBudget {
     ///
     /// Charging each attempt, instead of each finished operation, lets every
     /// in-flight request stop at its next retry once the budget is spent, so a
-    /// down remote costs about one timeout rather than one per object.
+    /// down remote costs about one timeout rather than one per object. A
+    /// running attempt is not cut short, so a remote that never answers an upload
+    /// costs the whole wait for that answer.
     ///
     /// A wait the store asks for before the retry (`Retry-After`) is charged by
     /// [`crate::retry_async_within`], which knows whether a retry follows.
