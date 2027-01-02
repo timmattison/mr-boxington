@@ -126,7 +126,7 @@ pub(crate) async fn diagnostic_chunk(
 
 #[cfg(test)]
 mod tests {
-    use super::test_server::IDLE;
+    use super::test_server::{ANSWER_LIMIT, IDLE};
     use super::*;
 
     #[tokio::test(start_paused = true)]
@@ -148,6 +148,30 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(started_at.elapsed(), IDLE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_sent_again_gets_the_full_limit_after_its_last_piece() {
+        let timer = UploadTimer::new(IDLE);
+        // The server refused the first request before it had read the body, and
+        // that connection still holds the rest.
+        let _refused = timer.bytes(Bytes::from_static(b"never taken"));
+        let body = timer.bytes(Bytes::from_static(b"taken"));
+        let started_at = Instant::now();
+
+        let error = timer
+            .bound(async move {
+                drop(body);
+                std::future::pending::<Result<()>>().await
+            })
+            .await
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("no progress for 240s"),
+            "{error:?}"
+        );
+        assert_eq!(started_at.elapsed(), ANSWER_LIMIT);
     }
 }
 
