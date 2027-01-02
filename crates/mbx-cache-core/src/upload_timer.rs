@@ -123,6 +123,13 @@ pub(crate) mod test_server {
     /// less than the 10 MiB that [`IDLE`] is worth. They held 5.4 MiB at most.
     const PER_MIB: Duration = Duration::from_secs(6);
 
+    /// How long an upload may wait for the server after its last piece.
+    pub(crate) const ANSWER_LIMIT: Duration = Duration::from_secs(4 * 60);
+
+    /// How far from [`ANSWER_LIMIT`] the server answers or gives up. Timers are
+    /// only exact to the millisecond.
+    const ANSWER_MARGIN: Duration = Duration::from_secs(1);
+
     /// How far the clock moves before each of the four pieces of a receipt.
     /// Together they take longer than [`IDLE`], and two of them do not.
     const PER_RECEIPT_PIECE: Duration = Duration::from_secs(25);
@@ -197,6 +204,16 @@ pub(crate) mod test_server {
             self.runtime.block_on(tokio::time::advance(by));
         }
 
+        /// Move the clock on past a timeout of a client that waits for nothing
+        /// else, then wait until the client has seen it.
+        fn advance_past_timeout(&self, by: Duration) {
+            self.until_client_runs(|| {
+                self.advance(by);
+                // An idle runtime looks at its timers only once it is woken.
+                self.runtime.spawn(async {});
+            });
+        }
+
         /// Do what the client waits for, then wait until it has run.
         fn until_client_runs(&self, action: impl FnOnce()) {
             let (runs, changed) = &*self.client_runs;
@@ -214,6 +231,14 @@ pub(crate) mod test_server {
     pub(crate) enum OnUpload {
         /// Take it, moving the clock on by [`PER_MIB`], then store it.
         Pace(TestClock),
+        /// Take it, then store it just within [`ANSWER_LIMIT`]. The client
+        /// cannot tell this from the last of its data taking that long to
+        /// arrive: it has given its last piece, and sees nothing until the
+        /// response.
+        DrainSlowly(TestClock),
+        /// Take it, then never answer, moving the clock on past
+        /// [`ANSWER_LIMIT`].
+        NeverAnswer(TestClock),
         /// Stop reading after the headers.
         Stall,
         /// Refuse it with a body that never arrives.
@@ -287,6 +312,17 @@ pub(crate) mod test_server {
                     } else {
                         ("201 Created", String::new())
                     }
+                }
+                OnUpload::DrainSlowly(clock) => {
+                    take_body(&mut reader, length, |_| {});
+                    clock.advance_past_timeout(ANSWER_LIMIT - ANSWER_MARGIN);
+                    ("201 Created", String::new())
+                }
+                OnUpload::NeverAnswer(clock) => {
+                    take_body(&mut reader, length, |_| {});
+                    clock.advance_past_timeout(ANSWER_LIMIT - ANSWER_MARGIN);
+                    clock.advance_past_timeout(2 * ANSWER_MARGIN);
+                    return;
                 }
                 OnUpload::DribbleReceipt(clock) => {
                     take_body(&mut reader, length, |_| {});

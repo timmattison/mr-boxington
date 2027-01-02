@@ -1679,6 +1679,34 @@ async fn a_slow_upload_to_a_bucket_outlasts_the_read_timeout() {
 }
 
 #[tokio::test]
+async fn an_upload_to_a_bucket_may_outlast_the_read_timeout_to_drain() {
+    use crate::upload_timer::test_server::{IDLE, OnUpload, TestClock, upload_server};
+    let mockito = mockito::Server::new_async().await;
+    let clock = TestClock::stop();
+    let store = S3RemoteCache::new(S3RemoteCacheConfig {
+        endpoint: Some(upload_server(OnUpload::DrainSlowly(clock.clone()))),
+        connect_timeout: IDLE,
+        read_timeout: IDLE,
+        ..config(&mockito)
+    })
+    .unwrap();
+    let payload = b"still on its way".to_vec();
+    let upload = BlobUpload {
+        digest: CacheDigest::blake3(&payload),
+        source: BlobSource::Bytes(payload),
+    };
+
+    // A bucket needs the length of the body up front, so the body ends there
+    // and not with a chunk of its own.
+    clock
+        .run(async move { store.put_blob(&upload).await })
+        .await
+        .unwrap();
+
+    assert!(clock.elapsed() > IDLE);
+}
+
+#[tokio::test]
 async fn a_bucket_rejection_whose_body_stalls_keeps_its_status() {
     let mockito = mockito::Server::new_async().await;
     let store = S3RemoteCache::new(S3RemoteCacheConfig {
