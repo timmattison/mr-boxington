@@ -5,7 +5,8 @@
 //! Blobs go up to hundreds of megabytes, and on a slow link a healthy upload
 //! takes longer than any timeout short enough to notice a dead server. Blob
 //! uploads therefore go through a client without that timeout, and are bounded
-//! here by the time since the connection last took a piece of the body.
+//! here by the time since the connection last took a piece of the body. The
+//! last piece gets more time, because the client cannot see it arrive.
 
 use crate::TransientRequest;
 use bytes::Bytes;
@@ -19,6 +20,17 @@ use tokio::time::Instant;
 /// The largest piece an in-memory body is handed over in, so that sending one
 /// shows progress too.
 const CHUNK_BYTES: usize = 64 * 1024;
+
+/// How many idle timeouts an upload may wait for the response head after the
+/// last piece of its body.
+///
+/// The socket buffers then still hold up to about 6 MiB, and nothing shows
+/// them drain. At the default idle timeout of 30 seconds, this is 2 minutes,
+/// so 6 MiB need a link of about 0.42 Mbit/s.
+///
+/// The wait does not depend on how fast the upload went: a body that fits in
+/// the buffers only shows how fast those fill, and a link can slow down.
+const IDLE_TIMEOUTS_AFTER_BODY: u32 = 4;
 
 /// The progress of one upload attempt.
 pub(crate) struct UploadTimer {
@@ -58,30 +70,43 @@ impl UploadTimer {
         })))
     }
 
-    /// Run `send`, failing it once nothing has progressed for the idle
-    /// timeout. That covers connecting, each piece of the request body, and the
-    /// wait for the response head once the body has been handed over.
+    /// How long the upload may go without progress now.
+    fn limit(&self) -> Duration {
+        // A body holds `progressed_at` until the connection has taken its last
+        // piece and drops it.
+        if Arc::strong_count(&self.progressed_at) > 1 {
+            self.idle
+        } else {
+            self.idle.saturating_mul(IDLE_TIMEOUTS_AFTER_BODY)
+        }
+    }
+
+    /// Run `attempt`, failing it once nothing has progressed for the idle
+    /// timeout. That covers connecting and each piece of the request body.
+    ///
+    /// A piece counts when the connection takes it, not when the server reads
+    /// it, so nothing counts while the socket buffers drain after the last
+    /// piece. The wait for the response head therefore gets
+    /// [`IDLE_TIMEOUTS_AFTER_BODY`] idle timeouts, counted from the last piece.
+    /// A healthy upload still fails if its link needs longer than that to drain
+    /// them, and a server that stops after the last piece is found that late.
     ///
     /// It does not cover the response body. The upload client has no read
     /// timeout, so whoever reads one has to bound each piece of it.
-    ///
-    /// Known limit: a piece counts when the connection takes it, not when the
-    /// server reads it. The socket buffers still hold some MiB after the last
-    /// piece, and nothing counts as progress while those drain. A link that
-    /// takes longer than the idle timeout for them fails a healthy upload.
     pub(crate) async fn bound<T>(&self, attempt: impl Future<Output = Result<T>>) -> Result<T> {
         self.progressed();
         let mut attempt = std::pin::pin!(attempt);
         loop {
-            let deadline = *self.progressed_at.lock().unwrap() + self.idle;
+            let deadline = *self.progressed_at.lock().unwrap() + self.limit();
             if let Ok(result) = tokio::time::timeout_at(deadline, attempt.as_mut()).await {
                 return result;
             }
-            if self.progressed_at.lock().unwrap().elapsed() >= self.idle {
+            let limit = self.limit();
+            if self.progressed_at.lock().unwrap().elapsed() >= limit {
                 return Err(jdx_err::Report::new(TransientRequest::Other(
                     "the upload stopped making progress",
                 ))
-                .wrap_err(format!("upload made no progress for {:?}", self.idle)));
+                .wrap_err(format!("upload made no progress for {limit:?}")));
             }
         }
     }
