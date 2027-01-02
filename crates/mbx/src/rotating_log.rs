@@ -59,7 +59,7 @@ impl RotatingLog {
     fn rotate(&self, dir: &Path, path: &Path, line: &[u8]) -> Result<()> {
         let mut lock = self
             .lock
-            .map(|name| fslock::LockFile::open(&dir.join(name)))
+            .map(|name| mbx_cache_core::open_shared_lock(&dir.join(name)))
             .transpose()?;
         let held = match &mut lock {
             Some(lock) => lock.try_lock()?,
@@ -122,6 +122,51 @@ mod tests {
             );
         }
         assert!(rotations > 2, "the previous generation was replaced too");
+    }
+
+    /// Accounts that share a cache through a group each rotate its logs, so each
+    /// one opens the lock for writing.
+    #[cfg(unix)]
+    #[test]
+    fn a_rotation_leaves_a_lock_that_the_group_can_open() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // The umask belongs to the process, and other tests create files too.
+        const CHILD: &str = "MBX_TEST_ROTATING_LOG_UMASK";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "rotating_log::tests::a_rotation_leaves_a_lock_that_the_group_can_open",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        // SAFETY: `umask` cannot fail, and this process runs only this test.
+        unsafe { libc::umask(0o002) };
+        let log = RotatingLog {
+            file: "log.jsonl",
+            previous: "log.jsonl.1",
+            lock: Some("log.lock"),
+            max_bytes: 10,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        log.append(dir.path(), b"first\n").unwrap();
+        log.append(dir.path(), b"second\n").unwrap();
+
+        let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
+        assert_eq!(read(log.previous), b"first\n", "the log was rotated");
+        let lock = std::fs::metadata(dir.path().join("log.lock")).unwrap();
+        let mode = lock.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o664, "the lock has the mode {mode:o}");
     }
 
     /// A full disk can take a part of a line and then not even its newline.

@@ -1,6 +1,6 @@
 [package]
 name = "mbx"
-version = "2.7.1-lfl.1"
+version = "2.7.1-lfl.3"
 description = "A build cache for Rust projects"
 edition.workspace = true
 rust-version.workspace = true
@@ -39,7 +39,7 @@ mbx-cache-cargo = { path = "../mbx-cache-cargo", version = "0.3.34", default-fea
 mbx-cache-cc = { path = "../mbx-cache-cc", version = "0.27.1", default-features = false }
 mbx-cache-rustc = { path = "../mbx-cache-rustc", version = "0.27.1", default-features = false }
 mbx-cache-store = { path = "../mbx-cache-store", version = "0.3.9", default-features = false }
-object = { version = "0.41", default-features = false, features = ["read_core", "std", "elf", "macho", "pe"] }
+object = { version = "0.41", default-features = false, features = ["read_core", "std", "archive", "elf", "macho", "pe"] }
 rand = "0.10"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 reflink-copy = "0.1"
@@ -54,8 +54,8 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync",
 toml = "1.1"
 toml_edit = "0.25"
 url = "2"
-usage-rs = { version = "7.0", features = ["config", "completions"] }
-usage-config = { version = "7", features = ["toml"] }
+usage-rs = { version = "8", features = ["config", "completions"] }
+usage-config = { version = "8", features = ["toml"] }
 which = "8"
 zstd = { version = "0.14", features = ["zstdmt"] }
 
