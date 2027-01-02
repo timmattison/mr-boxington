@@ -125,6 +125,33 @@ pub(crate) async fn diagnostic_chunk(
 }
 
 #[cfg(test)]
+mod tests {
+    use super::test_server::IDLE;
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_attempt_that_still_has_its_body_fails_after_one_idle_timeout() {
+        let timer = UploadTimer::new(IDLE);
+        let body = timer.bytes(Bytes::from_static(b"never taken"));
+        let started_at = Instant::now();
+
+        let error = timer
+            .bound(async move {
+                let _body = body;
+                std::future::pending::<Result<()>>().await
+            })
+            .await
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("no progress for 60s"),
+            "{error:?}"
+        );
+        assert_eq!(started_at.elapsed(), IDLE);
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod test_server {
     use std::future::Future;
     use std::io::{BufRead, Read, Write};
@@ -139,14 +166,22 @@ pub(crate) mod test_server {
     /// The idle timeout of the tests that move the clock.
     pub(crate) const IDLE: Duration = Duration::from_secs(60);
 
-    /// How much a paced upload sends. At [`PER_MIB`] it takes 96 seconds of the
-    /// test's clock, which is longer than [`IDLE`].
-    pub(crate) const PACED_BYTES: usize = 16 * MIB;
+    /// How much a paced upload sends. At [`PER_MIB`] it takes 256 seconds of
+    /// the test's clock.
+    pub(crate) const PACED_BYTES: usize = 32 * MIB;
 
     /// How far the clock moves for each MiB of a paced upload. The timer cannot
     /// see the server read what the socket buffers hold, so those must hold
-    /// less than the 10 MiB that [`IDLE`] is worth. They held 5.4 MiB at most.
-    const PER_MIB: Duration = Duration::from_secs(6);
+    /// less than the 7.5 MiB that [`IDLE`] is worth. They held 5.4 MiB at most.
+    const PER_MIB: Duration = Duration::from_secs(8);
+
+    // A paced upload outlasts both limits. The client may hand over the whole
+    // body before it looks at its timer, and would then miss that a piece did
+    // not count as progress.
+    const _: () = assert!(
+        PER_MIB.as_secs() * (PACED_BYTES / MIB) as u64 > ANSWER_LIMIT.as_secs(),
+        "raise PACED_BYTES: a paced upload must take longer than ANSWER_LIMIT"
+    );
 
     /// How long an upload may wait for the server after its last piece.
     pub(crate) const ANSWER_LIMIT: Duration = Duration::from_secs(4 * 60);
@@ -229,14 +264,15 @@ pub(crate) mod test_server {
             self.runtime.block_on(tokio::time::advance(by));
         }
 
-        /// Move the clock on past a timeout of a client that waits for nothing
-        /// else, then wait until the client has seen it.
-        fn advance_past_timeout(&self, by: Duration) {
-            self.until_client_runs(|| {
-                self.advance(by);
-                // An idle runtime looks at its timers only once it is woken.
-                self.runtime.spawn(async {});
-            });
+        /// Let the client act on each timeout that the clock has passed.
+        ///
+        /// Without this, a response could reach it first and hide the timeout.
+        fn let_timeouts_pass(&self) {
+            // An idle runtime looks at its timers only once it is woken. A task
+            // that yields runs again after that, and after the tasks whose
+            // timeouts have passed. It is canceled if the test has ended.
+            let looked = self.runtime.spawn(tokio::task::yield_now());
+            let _ = self.runtime.block_on(looked);
         }
 
         /// Do what the client waits for, then wait until it has run.
@@ -332,6 +368,7 @@ pub(crate) mod test_server {
                     take_body(&mut reader, length, |taken| {
                         clock.advance(PER_MIB.mul_f64(taken as f64 / MIB as f64));
                     });
+                    clock.let_timeouts_pass();
                     if request.starts_with("POST") {
                         ("200 OK", r#"{"created":1,"existing":0}"#.to_string())
                     } else {
@@ -340,13 +377,16 @@ pub(crate) mod test_server {
                 }
                 OnUpload::DrainSlowly(clock) => {
                     take_body(&mut reader, length, |_| {});
-                    clock.advance_past_timeout(ANSWER_LIMIT - ANSWER_MARGIN);
+                    clock.advance(ANSWER_LIMIT - ANSWER_MARGIN);
+                    clock.let_timeouts_pass();
                     ("201 Created", String::new())
                 }
                 OnUpload::NeverAnswer(clock) => {
                     take_body(&mut reader, length, |_| {});
-                    clock.advance_past_timeout(ANSWER_LIMIT - ANSWER_MARGIN);
-                    clock.advance_past_timeout(2 * ANSWER_MARGIN);
+                    clock.advance(ANSWER_LIMIT - ANSWER_MARGIN);
+                    clock.let_timeouts_pass();
+                    clock.advance(2 * ANSWER_MARGIN);
+                    clock.let_timeouts_pass();
                     return;
                 }
                 OnUpload::DribbleReceipt(clock) => {
